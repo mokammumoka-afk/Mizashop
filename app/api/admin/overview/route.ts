@@ -27,9 +27,10 @@ export async function GET(req: NextRequest) {
     couponsRes,
     bannersRes,
     recentUsersRes,
+    categoriesRes,
   ] = await Promise.all([
-    supabase.from('orders').select('total_lyd, status, created_at'),
-    supabase.from('order_items').select('product_id, title_snapshot, delivery_type, quantity, unit_price_lyd'),
+    supabase.from('orders').select('id, total_lyd, status, created_at'),
+    supabase.from('order_items').select('order_id, product_id, title_snapshot, delivery_type, quantity, unit_price_lyd'),
     supabase.from('profiles').select('id, is_blocked', { count: 'exact' }),
     supabase.from('products').select('id, delivery_type, is_published, is_archived, is_sold'),
     supabase.from('wallet_accounts').select('balance'),
@@ -53,10 +54,12 @@ export async function GET(req: NextRequest) {
       .select('id, full_name, phone, created_at, is_blocked')
       .order('created_at', { ascending: false })
       .limit(6),
+    supabase.from('categories').select('id', { count: 'exact', head: true }).eq('is_active', true),
   ]);
 
   const orders = ordersRes.data ?? [];
   const validOrders = orders.filter((o) => o.status !== 'cancelled' && o.status !== 'refunded');
+  const validOrderIds = new Set(validOrders.map((o) => o.id));
   const totalSales = validOrders.reduce((s, o) => s + Number(o.total_lyd ?? 0), 0);
   const todaySales = validOrders
     .filter((o) => o.created_at >= startOfDay)
@@ -112,9 +115,10 @@ export async function GET(req: NextRequest) {
     count,
   }));
 
-  // Real best-selling products aggregation
+  // Real best-selling products aggregation (excluding cancelled/refunded orders)
   const prodAgg = new Map<string, { title: string; units: number; revenue: number }>();
   for (const item of orderItemsRes.data ?? []) {
+    if (!validOrderIds.has(item.order_id)) continue;
     const cur = prodAgg.get(item.product_id) ?? {
       title: item.title_snapshot,
       units: 0,
@@ -170,6 +174,7 @@ export async function GET(req: NextRequest) {
       hiddenReviewsCount,
       activeCouponsCount,
       activeBannersCount,
+      categoriesCount: categoriesRes.count ?? 0,
       avgOrderValue: validOrders.length > 0 ? totalSales / validOrders.length : 0,
     },
     salesSeries,

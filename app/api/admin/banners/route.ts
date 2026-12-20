@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireStaff, writeAuditLog } from '@/lib/admin-auth';
+import { isSafeRelativeOrHttpUrl } from '@/lib/security/guards';
+
+const safeUrl = z
+  .string()
+  .max(500)
+  .refine((v) => !v.trim() || isSafeRelativeOrHttpUrl(v), { message: 'الرابط غير صالح' });
 
 const bannerSchema = z.object({
   id: z.string().uuid().optional(),
@@ -9,8 +15,8 @@ const bannerSchema = z.object({
   title_ar: z.string().min(2).max(160),
   subtitle_ar: z.string().max(300).nullable().optional(),
   cta_label_ar: z.string().max(60).nullable().optional(),
-  cta_href: z.string().max(200).nullable().optional(),
-  image_url: z.string().max(500).nullable().optional(),
+  cta_href: safeUrl.nullable().optional(),
+  image_url: safeUrl.nullable().optional(),
   sort_order: z.number().int().default(0),
   is_active: z.boolean().default(true),
 });
@@ -18,7 +24,8 @@ const bannerSchema = z.object({
 export async function GET(req: NextRequest) {
   const auth = await requireStaff(req, ['super_admin', 'admin']);
   if (auth instanceof NextResponse) return auth;
-  const { data } = await auth.supabase.from('banners').select('*').order('sort_order');
+  const { data, error } = await auth.supabase.from('banners').select('*').order('sort_order');
+  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
   return NextResponse.json({ items: data ?? [] });
 }
 

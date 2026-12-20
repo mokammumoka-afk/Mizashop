@@ -19,9 +19,23 @@ export async function GET(req: NextRequest) {
       .limit(120),
   ]);
 
+  if (reviewsRes.error || ticketsRes.error) {
+    return NextResponse.json(
+      { error: reviewsRes.error?.message || ticketsRes.error?.message || 'تعذر جلب البيانات.' },
+      { status: 500 }
+    );
+  }
+
+  const tickets = (ticketsRes.data ?? []).map((t) => ({
+    ...t,
+    support_messages: [...((t.support_messages as Array<{ created_at: string }>) ?? [])].sort((a, b) =>
+      a.created_at.localeCompare(b.created_at)
+    ),
+  }));
+
   return NextResponse.json({
     reviews: reviewsRes.data ?? [],
-    tickets: ticketsRes.data ?? [],
+    tickets,
   });
 }
 
@@ -51,10 +65,11 @@ export async function PATCH(req: NextRequest) {
   if (!parsed.success) return NextResponse.json({ error: 'بيانات غير صالحة.' }, { status: 400 });
 
   if (parsed.data.kind === 'review_visibility') {
-    await auth.supabase
+    const { error } = await auth.supabase
       .from('reviews')
       .update({ is_visible: parsed.data.is_visible })
       .eq('id', parsed.data.review_id);
+    if (error) return NextResponse.json({ error: error.message }, { status: 400 });
     await writeAuditLog(auth.supabase, {
       actor_id: auth.userId,
       action: parsed.data.is_visible ? 'review_shown' : 'review_hidden',
@@ -65,10 +80,11 @@ export async function PATCH(req: NextRequest) {
   }
 
   if (parsed.data.kind === 'ticket_status') {
-    await auth.supabase
+    const { error } = await auth.supabase
       .from('support_tickets')
-      .update({ status: parsed.data.status })
+      .update({ status: parsed.data.status, updated_at: new Date().toISOString() })
       .eq('id', parsed.data.ticket_id);
+    if (error) return NextResponse.json({ error: error.message }, { status: 400 });
     await writeAuditLog(auth.supabase, {
       actor_id: auth.userId,
       action: 'ticket_status_updated',
@@ -79,19 +95,27 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ ok: true });
   }
 
-  await auth.supabase.from('support_messages').insert({
+  const { error: msgErr } = await auth.supabase.from('support_messages').insert({
     ticket_id: parsed.data.ticket_id,
     sender_id: auth.userId,
     is_staff_reply: true,
     message_body: parsed.data.message_body,
   });
+  if (msgErr) return NextResponse.json({ error: msgErr.message }, { status: 400 });
 
   if (parsed.data.status) {
     await auth.supabase
       .from('support_tickets')
-      .update({ status: parsed.data.status })
+      .update({ status: parsed.data.status, updated_at: new Date().toISOString() })
       .eq('id', parsed.data.ticket_id);
   }
+
+  await writeAuditLog(auth.supabase, {
+    actor_id: auth.userId,
+    action: 'ticket_reply',
+    target_table: 'support_tickets',
+    target_id: parsed.data.ticket_id,
+  });
 
   const { data: ticket } = await auth.supabase
     .from('support_tickets')

@@ -7,6 +7,7 @@ import {
   EyeOff,
   Loader2,
   MessageSquare,
+  RefreshCw,
   Send,
   Star,
   Trash2,
@@ -54,19 +55,38 @@ export function AdminReviewsSupportView({
   const [subTab, setSubTab] = useState<'tickets' | 'reviews'>('tickets');
   const [reviews, setReviews] = useState<AdminReview[]>([]);
   const [tickets, setTickets] = useState<AdminTicket[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState<Record<string, string>>({});
   const [ticketFilter, setTicketFilter] = useState('all');
   const [delReview, setDelReview] = useState<AdminReview | null>(null);
 
   const load = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const res = await fetch('/api/admin/reviews-support', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const data = (await res.json()) as { reviews?: AdminReview[]; tickets?: AdminTicket[] };
-    setReviews(data.reviews ?? []);
-    setTickets(data.tickets ?? []);
-  }, [accessToken, isStaffReady]);
+    setLoading(true);
+    try {
+      const res = await fetch('/api/admin/reviews-support', {
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        reviews?: AdminReview[];
+        tickets?: AdminTicket[];
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب التذاكر والتقييمات', 'error');
+        return;
+      }
+      setReviews(data.reviews ?? []);
+      setTickets(data.tickets ?? []);
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
@@ -76,15 +96,118 @@ export function AdminReviewsSupportView({
   const filteredTickets =
     ticketFilter === 'all' ? tickets : tickets.filter((t) => t.status === ticketFilter);
 
+  const handleUpdateTicketStatus = async (ticketId: string, status: string) => {
+    if (!accessToken) return;
+    setBusyId(ticketId);
+    try {
+      const res = await fetch('/api/admin/reviews-support', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ kind: 'ticket_status', ticket_id: ticketId, status }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر تحديث حالة التذكرة', 'error');
+        return;
+      }
+      onNotify('تم تحديث حالة التذكرة', 'success');
+      await load();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSendReply = async (ticketId: string) => {
+    const body = replyText[ticketId]?.trim();
+    if (!body || !accessToken) return;
+    setBusyId(ticketId);
+    try {
+      const res = await fetch('/api/admin/reviews-support', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          kind: 'ticket_reply',
+          ticket_id: ticketId,
+          message_body: body,
+          status: 'in_progress',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر إرسال الرد', 'error');
+        return;
+      }
+      setReplyText((p) => ({ ...p, [ticketId]: '' }));
+      onNotify('تم إرسال الرد وإشعار العميل', 'success');
+      await load();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleReviewVisibility = async (r: AdminReview) => {
+    if (!accessToken) return;
+    setBusyId(r.id);
+    try {
+      const res = await fetch('/api/admin/reviews-support', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          kind: 'review_visibility',
+          review_id: r.id,
+          is_visible: !r.is_visible,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر تحديث ظهور التقييم', 'error');
+        return;
+      }
+      onNotify(r.is_visible ? 'تم إخفاء التقييم' : 'تم إظهار التقييم', 'success');
+      await load();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const deleteReview = async () => {
     if (!delReview || !accessToken) return;
-    await fetch(`/api/admin/reviews-support?review_id=${encodeURIComponent(delReview.id)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    onNotify('تم حذف التقييم نهائياً', 'success');
-    setDelReview(null);
-    await load();
+    setBusyId(delReview.id);
+    try {
+      const res = await fetch(`/api/admin/reviews-support?review_id=${encodeURIComponent(delReview.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر حذف التقييم', 'error');
+        return;
+      }
+      onNotify('تم حذف التقييم نهائياً', 'success');
+      setDelReview(null);
+      await load();
+    } finally {
+      setBusyId(null);
+    }
   };
 
   return (
@@ -92,6 +215,19 @@ export function AdminReviewsSupportView({
       <AdminPageHeader
         title="التقييمات ومركز الدعم الفني"
         subtitle="الرد على تذاكر العملاء وإدارة حالاتها مع إشعارات فورية، وإشراف كامل على التقييمات الموثقة."
+        actions={
+          isStaffReady && (
+            <button
+              type="button"
+              onClick={() => void load()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          )
+        }
       />
 
       {!isStaffReady ? (
@@ -156,21 +292,10 @@ export function AdminReviewsSupportView({
                         </p>
                       </div>
                       <select
+                        disabled={busyId === t.id}
                         value={t.status}
-                        onChange={async (e) => {
-                          if (!accessToken) return;
-                          await fetch('/api/admin/reviews-support', {
-                            method: 'PATCH',
-                            headers: {
-                              'Content-Type': 'application/json',
-                              Authorization: `Bearer ${accessToken}`,
-                            },
-                            body: JSON.stringify({ kind: 'ticket_status', ticket_id: t.id, status: e.target.value }),
-                          });
-                          onNotify('تم تحديث حالة التذكرة', 'success');
-                          await load();
-                        }}
-                        className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold"
+                        onChange={(e) => void handleUpdateTicketStatus(t.id, e.target.value)}
+                        className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold disabled:opacity-50"
                       >
                         <option value="open">مفتوحة</option>
                         <option value="in_progress">قيد المتابعة</option>
@@ -196,34 +321,22 @@ export function AdminReviewsSupportView({
                         type="text"
                         value={replyText[t.id] ?? ''}
                         onChange={(e) => setReplyText((p) => ({ ...p, [t.id]: e.target.value }))}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleSendReply(t.id);
+                          }
+                        }}
                         placeholder="اكتب رد فريق الدعم..."
                         className="flex-1 rounded-xl border border-slate-200 px-3 py-2 outline-none focus:border-[#702BE8]"
                       />
                       <button
                         type="button"
-                        onClick={async () => {
-                          const body = replyText[t.id]?.trim();
-                          if (!body || !accessToken) return;
-                          await fetch('/api/admin/reviews-support', {
-                            method: 'PATCH',
-                            headers: {
-                              'Content-Type': 'application/json',
-                              Authorization: `Bearer ${accessToken}`,
-                            },
-                            body: JSON.stringify({
-                              kind: 'ticket_reply',
-                              ticket_id: t.id,
-                              message_body: body,
-                              status: 'in_progress',
-                            }),
-                          });
-                          setReplyText((p) => ({ ...p, [t.id]: '' }));
-                          onNotify('تم إرسال الرد وإشعار العميل', 'success');
-                          await load();
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 font-bold text-white"
+                        disabled={busyId === t.id || !replyText[t.id]?.trim()}
+                        onClick={() => void handleSendReply(t.id)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 font-bold text-white disabled:opacity-50"
                       >
-                        <Send className="h-3.5 w-3.5" />
+                        {busyId === t.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
                         <span>إرسال</span>
                       </button>
                     </div>
@@ -256,32 +369,18 @@ export function AdminReviewsSupportView({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={async () => {
-                          if (!accessToken) return;
-                          await fetch('/api/admin/reviews-support', {
-                            method: 'PATCH',
-                            headers: {
-                              'Content-Type': 'application/json',
-                              Authorization: `Bearer ${accessToken}`,
-                            },
-                            body: JSON.stringify({
-                              kind: 'review_visibility',
-                              review_id: r.id,
-                              is_visible: !r.is_visible,
-                            }),
-                          });
-                          onNotify(r.is_visible ? 'تم إخفاء التقييم' : 'تم إظهار التقييم', 'success');
-                          await load();
-                        }}
-                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 font-bold"
+                        disabled={busyId === r.id}
+                        onClick={() => void handleToggleReviewVisibility(r)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 font-bold disabled:opacity-50"
                       >
                         {r.is_visible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                         <span>{r.is_visible ? 'إخفاء' : 'إظهار'}</span>
                       </button>
                       <button
                         type="button"
+                        disabled={busyId === r.id}
                         onClick={() => setDelReview(r)}
-                        className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-50 text-rose-600"
+                        className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-50 text-rose-600 disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -298,6 +397,7 @@ export function AdminReviewsSupportView({
         title="حذف التقييم؟"
         description="سيتم حذف هذا التقييم نهائياً وإعادة حساب متوسط تقييم المنتج تلقائياً."
         confirmLabel="حذف"
+        loading={Boolean(delReview && busyId === delReview.id)}
         onConfirm={() => void deleteReview()}
         onCancel={() => setDelReview(null)}
       />
@@ -310,9 +410,16 @@ interface NotificationLog {
   title_ar: string;
   body_ar: string;
   category: string;
+  action_href?: string | null;
   is_read: boolean;
   created_at: string;
   profiles?: { full_name?: string; phone?: string } | null;
+}
+
+interface SelectableUser {
+  id: string;
+  full_name: string;
+  phone: string;
 }
 
 export function AdminNotificationsView({
@@ -325,10 +432,14 @@ export function AdminNotificationsView({
   onNotify: NotifyFn;
 }) {
   const [items, setItems] = useState<NotificationLog[]>([]);
+  const [users, setUsers] = useState<SelectableUser[]>([]);
+  const [loading, setLoading] = useState(false);
   const [mode, setMode] = useState<'all' | 'single'>('all');
   const [userId, setUserId] = useState('');
+  const [manualUuid, setManualUuid] = useState(false);
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
+  const [actionHref, setActionHref] = useState('');
   const [category, setCategory] = useState<
     'general' | 'promo' | 'order' | 'wallet' | 'security' | 'support'
   >('promo');
@@ -337,16 +448,41 @@ export function AdminNotificationsView({
 
   const load = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const res = await fetch('/api/admin/notifications', {
-      credentials: 'include',
-      headers: {
-        'X-Requested-With': 'ZarnixStore',
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
-    const data = (await res.json()) as { items?: NotificationLog[] };
-    setItems(data.items ?? []);
-  }, [accessToken, isStaffReady]);
+    setLoading(true);
+    try {
+      const [nRes, uRes] = await Promise.all([
+        fetch('/api/admin/notifications', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+        fetch('/api/admin/users', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+      ]);
+      const data = (await nRes.json().catch(() => ({}))) as {
+        items?: NotificationLog[];
+        error?: string;
+      };
+      if (!nRes.ok) {
+        onNotify(data.error || 'تعذر جلب سجل الإشعارات', 'error');
+        return;
+      }
+      setItems(data.items ?? []);
+      if (uRes.ok) {
+        const uData = (await uRes.json().catch(() => ({}))) as { items?: SelectableUser[] };
+        setUsers(uData.items ?? []);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
@@ -372,10 +508,11 @@ export function AdminNotificationsView({
           title_ar: title,
           body_ar: body,
           category,
+          action_href: actionHref.trim() || null,
           send_push: sendPush,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         count?: number;
         push?: { sent?: number };
         error?: string;
@@ -388,6 +525,7 @@ export function AdminNotificationsView({
       onNotify(`تم إرسال الإشعار الفوري إلى ${data.count ?? 1} عميل${pushNote}`, 'success');
       setTitle('');
       setBody('');
+      setActionHref('');
       await load();
     } finally {
       setSending(false);
@@ -398,7 +536,20 @@ export function AdminNotificationsView({
     <div className="space-y-4">
       <AdminPageHeader
         title="بث الإشعارات الفورية"
-        subtitle="أرسل إشعاراً مباشراً لعميل محدد أو بثاً جماعياً لكل العملاء النشطين عبر Supabase Realtime."
+        subtitle="أرسل إشعاراً مباشراً لعميل محدد أو بثاً جماعياً لكل العملاء النشطين عبر Supabase Realtime و Web Push."
+        actions={
+          isStaffReady && (
+            <button
+              type="button"
+              onClick={() => void load()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          )
+        }
       />
 
       {!isStaffReady ? (
@@ -413,7 +564,7 @@ export function AdminNotificationsView({
                 className="rounded-xl border border-slate-200 px-3 py-2 font-bold"
               >
                 <option value="all">جميع العملاء النشطين</option>
-                <option value="single">عميل محدد (UUID)</option>
+                <option value="single">عميل محدد</option>
               </select>
               <select
                 value={category}
@@ -428,25 +579,62 @@ export function AdminNotificationsView({
                 <option value="support">دعم فني</option>
               </select>
               {mode === 'single' && (
-                <input
-                  type="text"
-                  required
-                  dir="ltr"
-                  value={userId}
-                  onChange={(e) => setUserId(e.target.value)}
-                  placeholder="User UUID"
-                  className="rounded-xl border border-slate-200 px-3 py-2 font-mono"
-                />
+                <div className="space-y-1">
+                  {!manualUuid && users.length > 0 ? (
+                    <select
+                      required
+                      value={userId}
+                      onChange={(e) => setUserId(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 font-bold"
+                    >
+                      <option value="">اختر العميل المستهدف</option>
+                      {users.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.full_name || 'عميل'} ({u.phone || u.id.slice(0, 8)})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      dir="ltr"
+                      value={userId}
+                      onChange={(e) => setUserId(e.target.value)}
+                      placeholder="User UUID"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono"
+                    />
+                  )}
+                  {users.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setManualUuid((v) => !v)}
+                      className="text-[10px] font-bold text-[#702BE8] hover:underline"
+                    >
+                      {manualUuid ? 'الاختيار من القائمة' : 'أو إدخال UUID يدوياً'}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-            <input
-              type="text"
-              required
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="عنوان الإشعار..."
-              className="w-full rounded-xl border border-slate-200 px-3 py-2 font-bold"
-            />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="عنوان الإشعار..."
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-bold"
+              />
+              <input
+                type="text"
+                dir="ltr"
+                value={actionHref}
+                onChange={(e) => setActionHref(e.target.value)}
+                placeholder="رابط التوجيه (اختياري) مثال: /?tab=categories"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono"
+              />
+            </div>
             <textarea
               rows={2}
               required
@@ -502,3 +690,4 @@ export function AdminNotificationsView({
     </div>
   );
 }
+

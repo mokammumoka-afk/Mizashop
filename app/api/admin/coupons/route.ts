@@ -28,6 +28,9 @@ export async function POST(req: NextRequest) {
   if (auth instanceof NextResponse) return auth;
   const parsed = couponSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'بيانات الكوبون غير صالحة.' }, { status: 400 });
+  if (parsed.data.discount_type === 'percent' && parsed.data.discount_value > 100) {
+    return NextResponse.json({ error: 'نسبة الخصم يجب ألا تتجاوز 100%.' }, { status: 400 });
+  }
   const { id: _ignore, ...payload } = parsed.data;
   void _ignore;
   const { data, error } = await auth.supabase
@@ -48,6 +51,9 @@ export async function PATCH(req: NextRequest) {
   if (!id) return NextResponse.json({ error: 'معرّف الكوبون مطلوب.' }, { status: 400 });
   const parsed = couponSchema.partial().safeParse(raw);
   if (!parsed.success) return NextResponse.json({ error: 'بيانات التعديل غير صالحة.' }, { status: 400 });
+  if (parsed.data.discount_type === 'percent' && typeof parsed.data.discount_value === 'number' && parsed.data.discount_value > 100) {
+    return NextResponse.json({ error: 'نسبة الخصم يجب ألا تتجاوز 100%.' }, { status: 400 });
+  }
   const { id: _ignore, ...updates } = parsed.data;
   void _ignore;
   if (typeof updates.code === 'string') updates.code = updates.code.toUpperCase().trim();
@@ -63,7 +69,15 @@ export async function DELETE(req: NextRequest) {
   const id = req.nextUrl.searchParams.get('id');
   if (!id) return NextResponse.json({ error: 'معرّف الكوبون مطلوب.' }, { status: 400 });
   const { error } = await auth.supabase.from('coupons').delete().eq('id', id);
-  if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+  if (error) {
+    if (error.code === '23503') {
+      return NextResponse.json(
+        { error: 'لا يمكن حذف كوبون مستخدم في طلبات سابقة؛ يمكنك إيقافه بدلاً من الحذف.' },
+        { status: 409 }
+      );
+    }
+    return NextResponse.json({ error: error.message }, { status: 400 });
+  }
   await writeAuditLog(auth.supabase, { actor_id: auth.userId, action: 'coupon_deleted', target_table: 'coupons', target_id: id });
   return NextResponse.json({ ok: true });
 }

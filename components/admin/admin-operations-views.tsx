@@ -5,7 +5,9 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Ban,
+  Check,
   CheckCircle2,
+  Copy,
   CreditCard,
   Download,
   Eye,
@@ -17,10 +19,11 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import type { OrderStatus } from '@/types/zarnix';
+import type { AppRole, OrderStatus } from '@/types/zarnix';
 import { formatArabicDate, formatLYD, getDeliveryTypeMeta, getOrderStatusLabel } from '@/lib/format';
 import { getMyPayMethodLabel } from '@/lib/mypay-methods';
-import { downloadCsv, ORDER_STATUS_AR, type NotifyFn } from './admin-types';
+import { verifyBiometricStepUp } from '@/lib/biometrics-client';
+import { downloadCsv, ORDER_STATUS_AR, ROLE_META, type NotifyFn } from './admin-types';
 import {
   AdminPageHeader,
   DrawerModal,
@@ -71,7 +74,9 @@ export function AdminOrdersView({
   const [q, setQ] = useState('');
 
   const [editing, setEditing] = useState<{ order: AdminOrder; item: AdminOrderItem } | null>(null);
+  const [orderStatus, setOrderStatus] = useState<OrderStatus>('preparing');
   const [deliveryStatus, setDeliveryStatus] = useState<OrderStatus>('preparing');
+  const [refundToWallet, setRefundToWallet] = useState(false);
   const [liveSiteUrl, setLiveSiteUrl] = useState('');
   const [deliveryUrl, setDeliveryUrl] = useState('');
   const [storagePath, setStoragePath] = useState('');
@@ -89,14 +94,22 @@ export function AdminOrdersView({
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (q.trim()) params.set('q', q.trim());
       const res = await fetch(`/api/admin/orders?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      const data = (await res.json()) as { items?: AdminOrder[] };
+      const data = (await res.json().catch(() => ({}))) as { items?: AdminOrder[]; error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب الطلبات', 'error');
+        return;
+      }
       setOrders(data.items ?? []);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, isStaffReady, statusFilter, q]);
+  }, [accessToken, isStaffReady, statusFilter, q, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void loadOrders(), 0);
@@ -105,7 +118,9 @@ export function AdminOrdersView({
 
   const openFulfillment = (order: AdminOrder, item: AdminOrderItem) => {
     setEditing({ order, item });
+    setOrderStatus(order.status);
     setDeliveryStatus(item.delivery_status);
+    setRefundToWallet(false);
     setLiveSiteUrl(item.live_site_url ?? '');
     setDeliveryUrl(item.delivery_url ?? '');
     setStoragePath(item.storage_file_path ?? '');
@@ -121,14 +136,17 @@ export function AdminOrdersView({
     try {
       const res = await fetch('/api/admin/orders', {
         method: 'PATCH',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           order_id: editing.order.id,
-          status: deliveryStatus,
+          status: orderStatus,
           internal_notes: internalNotes || null,
+          refund_to_wallet: orderStatus === 'refunded' ? refundToWallet : false,
           item_update: {
             order_item_id: editing.item.id,
             delivery_status: deliveryStatus,
@@ -141,11 +159,15 @@ export function AdminOrdersView({
           },
         }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; refunded_amount?: number };
       if (!res.ok) {
-        onNotify('تعذر تحديث بيانات التسليم', 'error');
+        onNotify(data.error || 'تعذر تحديث بيانات التسليم', 'error');
         return;
       }
-      onNotify('تم تحديث حالة الطلب والتسليم وإرسال إشعار للعميل', 'success');
+      const refundNote = data.refunded_amount && data.refunded_amount > 0
+        ? ` وتم استرداد ${formatLYD(data.refunded_amount)} لمحفظة العميل`
+        : '';
+      onNotify(`تم تحديث حالة الطلب والتسليم وإرسال إشعار للعميل${refundNote}`, 'success');
       setEditing(null);
       await loadOrders();
     } finally {
@@ -172,18 +194,31 @@ export function AdminOrdersView({
     <div className="space-y-4">
       <AdminPageHeader
         title={`إدارة الطلبات والتسليمات (${orders.length})`}
-        subtitle="إدارة حالات الطلبات، رفع حزم الكود الخاصة، ربط مواقع الاستضافة وتواريخ الانتهاء، وإشعار العملاء تلقائياً."
+        subtitle="إدارة حالات الطلبات، رفع حزم الكود الخاصة، ربط مواقع الاستضافة وتواريخ الانتهاء، والاسترداد الذري للمحفظة."
         actions={
-          orders.length > 0 && (
-            <button
-              type="button"
-              onClick={exportCsv}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>تصدير CSV</span>
-            </button>
-          )
+          <div className="flex items-center gap-2">
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void loadOrders()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
+            {orders.length > 0 && (
+              <button
+                type="button"
+                onClick={exportCsv}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>تصدير CSV</span>
+              </button>
+            )}
+          </div>
         }
       />
 
@@ -206,6 +241,7 @@ export function AdminOrdersView({
             { id: 'ready_for_delivery', label: 'جاهز' },
             { id: 'delivered', label: 'تم التسليم' },
             { id: 'cancelled', label: 'ملغي' },
+            { id: 'refunded', label: 'مسترد' },
           ].map((s) => (
             <button
               key={s.id}
@@ -311,21 +347,57 @@ export function AdminOrdersView({
         }
       >
         <div className="space-y-3 text-xs">
-          <label className="block font-bold text-slate-600">
-            حالة الطلب والتسليم
-            <select
-              value={deliveryStatus}
-              onChange={(e) => setDeliveryStatus(e.target.value as OrderStatus)}
-              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-bold"
-            >
-              <option value="processing">قيد المعالجة</option>
-              <option value="preparing">قيد التجهيز</option>
-              <option value="ready_for_delivery">جاهز للتسليم</option>
-              <option value="delivered">تم التسليم</option>
-              <option value="cancelled">ملغي</option>
-              <option value="refunded">مسترد</option>
-            </select>
-          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block font-bold text-slate-600">
+              حالة الطلب العام
+              <select
+                value={orderStatus}
+                onChange={(e) => {
+                  const val = e.target.value as OrderStatus;
+                  setOrderStatus(val);
+                  if ((editing?.order.order_items?.length ?? 1) <= 1) {
+                    setDeliveryStatus(val);
+                  }
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-bold"
+              >
+                <option value="processing">قيد المعالجة</option>
+                <option value="preparing">قيد التجهيز</option>
+                <option value="ready_for_delivery">جاهز للتسليم</option>
+                <option value="delivered">تم التسليم</option>
+                <option value="cancelled">ملغي</option>
+                <option value="refunded">مسترد</option>
+              </select>
+            </label>
+            <label className="block font-bold text-slate-600">
+              حالة تسليم هذا العنصر
+              <select
+                value={deliveryStatus}
+                onChange={(e) => setDeliveryStatus(e.target.value as OrderStatus)}
+                className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-bold"
+              >
+                <option value="processing">قيد المعالجة</option>
+                <option value="preparing">قيد التجهيز</option>
+                <option value="ready_for_delivery">جاهز للتسليم</option>
+                <option value="delivered">تم التسليم</option>
+                <option value="cancelled">ملغي</option>
+                <option value="refunded">مسترد</option>
+              </select>
+            </label>
+          </div>
+          {orderStatus === 'refunded' && editing?.order.status !== 'refunded' && (
+            <label className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 font-bold text-amber-900 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={refundToWallet}
+                onChange={(e) => setRefundToWallet(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                استرداد قيمة الطلب ({formatLYD(Number(editing?.order.total_lyd ?? 0))}) تلقائياً إلى محفظة العميل (يُنفّذ مرة واحدة فقط)
+              </span>
+            </label>
+          )}
           <label className="block font-bold text-slate-600">
             ملف الحزمة في Storage الخاص
             <div className="mt-1 flex gap-2">
@@ -453,20 +525,40 @@ export function AdminUsersView({
 
   const [blockTarget, setBlockTarget] = useState<AdminUser | null>(null);
   const [blockReason, setBlockReason] = useState('');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const copyUuid = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(id);
+      onNotify('تم نسخ معرّف المستخدم (UUID)', 'info');
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+    } catch {
+      onNotify('تعذر النسخ التلقائي', 'error');
+    }
+  };
 
   const load = useCallback(async (search = '') => {
     if (!isStaffReady || !accessToken) return;
     setLoading(true);
     try {
       const res = await fetch(`/api/admin/users?q=${encodeURIComponent(search)}`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      const data = (await res.json()) as { items?: AdminUser[] };
+      const data = (await res.json().catch(() => ({}))) as { items?: AdminUser[]; error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب قائمة العملاء', 'error');
+        return;
+      }
       setUsers(data.items ?? []);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, isStaffReady]);
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
@@ -478,10 +570,17 @@ export function AdminUsersView({
     setLoadingDetail(true);
     try {
       const res = await fetch(`/api/admin/users?user_id=${encodeURIComponent(userId)}`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      if (!res.ok) return;
-      const data = (await res.json()) as Customer360;
+      const data = (await res.json().catch(() => ({}))) as Customer360 & { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر فتح ملف العميل', 'error');
+        return;
+      }
       setDetail(data);
     } finally {
       setLoadingDetail(false);
@@ -496,8 +595,10 @@ export function AdminUsersView({
     }
     const res = await fetch('/api/admin/users', {
       method: 'PATCH',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'ZarnixStore',
         Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify({
@@ -506,8 +607,9 @@ export function AdminUsersView({
         reason: blockReason.trim(),
       }),
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
-      onNotify('تعذر تحديث حالة الحساب', 'error');
+      onNotify(data.error || 'تعذر تحديث حالة الحساب', 'error');
       return;
     }
     onNotify(blockTarget.is_blocked ? 'تم إعادة تفعيل الحساب' : 'تم حظر الحساب وتوثيق السبب', 'success');
@@ -520,7 +622,20 @@ export function AdminUsersView({
     <div className="space-y-4">
       <AdminPageHeader
         title={`المستخدمون والعملاء (${users.length})`}
-        subtitle="بحث شامل، ملف العميل 360° (الطلبات، المحفظة، الإيداعات، التذاكر)، والحظر الموثق بالسبب."
+        subtitle="بحث شامل، ملف العميل 360° (الطلبات، المحفظة، الإيداعات، التذاكر)، نسخ المعرّف، والحظر الموثق بالسبب."
+        actions={
+          isStaffReady && (
+            <button
+              type="button"
+              onClick={() => void load(q)}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          )
+        }
       />
 
       <div className="flex gap-2 rounded-2xl border border-slate-200 bg-white p-3">
@@ -530,6 +645,12 @@ export function AdminUsersView({
             type="text"
             value={q}
             onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void load(q);
+              }
+            }}
             placeholder="بحث بالاسم أو الهاتف أو البريد..."
             className="w-full bg-transparent text-xs outline-none"
           />
@@ -557,7 +678,7 @@ export function AdminUsersView({
                 <th className="px-4 py-3 font-bold">العميل</th>
                 <th className="px-4 py-3 font-bold">الهاتف</th>
                 <th className="px-4 py-3 font-bold">الرصيد</th>
-                <th className="px-4 py-3 font-bold">الحالة</th>
+                <th className="px-4 py-3 font-bold">الدور والحالة</th>
                 <th className="px-4 py-3 font-bold text-left">إجراءات</th>
               </tr>
             </thead>
@@ -566,16 +687,37 @@ export function AdminUsersView({
                 <tr key={u.id} className="hover:bg-slate-50/70">
                   <td className="px-4 py-3">
                     <p className="font-extrabold text-[#17183F]">{u.full_name || 'عميل'}</p>
-                    <p className="text-[10px] text-slate-400">{u.email || formatArabicDate(u.created_at)}</p>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+                      <span>{u.email || formatArabicDate(u.created_at)}</span>
+                      <button
+                        type="button"
+                        onClick={() => void copyUuid(u.id)}
+                        title={u.id}
+                        className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 hover:bg-slate-200"
+                      >
+                        {copiedId === u.id ? <Check className="h-2.5 w-2.5 text-emerald-600" /> : <Copy className="h-2.5 w-2.5" />}
+                        <span>{u.id.slice(0, 8)}</span>
+                      </button>
+                    </div>
                   </td>
                   <td className="px-4 py-3 tabular-nums" dir="ltr">{u.phone || '—'}</td>
                   <td className="px-4 py-3 font-black text-[#5B21B6] tabular-nums">
                     {formatLYD(Number(u.wallet_accounts?.[0]?.balance ?? 0))}
                   </td>
                   <td className="px-4 py-3">
-                    <StatusBadge tone={u.is_blocked ? 'rose' : 'green'}>
-                      {u.is_blocked ? 'محظور' : 'نشط'}
-                    </StatusBadge>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <StatusBadge tone={u.is_blocked ? 'rose' : 'green'}>
+                        {u.is_blocked ? 'محظور' : 'نشط'}
+                      </StatusBadge>
+                      {(u.user_roles ?? []).map((r) => {
+                        const meta = ROLE_META[r.role as AppRole];
+                        return meta ? (
+                          <StatusBadge key={r.role} tone={meta.tone}>
+                            {meta.label}
+                          </StatusBadge>
+                        ) : null;
+                      })}
+                    </div>
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center justify-end gap-1.5">
@@ -621,7 +763,20 @@ export function AdminUsersView({
           <TableSkeleton rows={4} cols={3} />
         ) : detail ? (
           <div className="space-y-4 text-xs">
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+              <span className="font-mono text-[11px] text-slate-600" dir="ltr">
+                {detail.customer.id}
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyUuid(detail.customer.id)}
+                className="inline-flex items-center gap-1 rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-bold text-slate-700"
+              >
+                {copiedId === detail.customer.id ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                <span>نسخ UUID</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="rounded-xl bg-[#F3EDFF] p-3">
                 <p className="text-[11px] text-[#5B21B6]">الرصيد</p>
                 <p className="mt-1 text-base font-black text-[#17183F] tabular-nums">
@@ -631,6 +786,10 @@ export function AdminUsersView({
               <div className="rounded-xl bg-slate-50 p-3">
                 <p className="text-[11px] text-slate-500">الطلبات</p>
                 <p className="mt-1 text-base font-black text-[#17183F] tabular-nums">{detail.orders.length}</p>
+              </div>
+              <div className="rounded-xl bg-slate-50 p-3">
+                <p className="text-[11px] text-slate-500">الإيداعات</p>
+                <p className="mt-1 text-base font-black text-[#17183F] tabular-nums">{detail.deposits.length}</p>
               </div>
               <div className="rounded-xl bg-slate-50 p-3">
                 <p className="text-[11px] text-slate-500">التذاكر</p>
@@ -645,8 +804,34 @@ export function AdminUsersView({
                 <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
                   {detail.orders.map((o) => (
                     <div key={o.id} className="flex items-center justify-between px-3 py-2">
-                      <span className="font-bold tabular-nums">#{o.order_number}</span>
+                      <div>
+                        <span className="font-bold tabular-nums">#{o.order_number}</span>
+                        <span className="mx-2 text-[11px] text-slate-400">{ORDER_STATUS_AR[o.status] ?? o.status}</span>
+                      </div>
                       <span className="font-black text-[#5B21B6] tabular-nums">{formatLYD(Number(o.total_lyd))}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <h4 className="font-black text-[#17183F] mb-2">إيداعات الشحن ({detail.deposits.length})</h4>
+              {detail.deposits.length === 0 ? (
+                <p className="text-slate-400">لا توجد عمليات شحن.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                  {detail.deposits.slice(0, 8).map((dep) => (
+                    <div key={dep.id} className="flex items-center justify-between px-3 py-2">
+                      <div>
+                        <span className="font-bold">{getMyPayMethodLabel(dep.payment_method)}</span>
+                        <span className="mx-2 text-[10px] text-slate-400">{formatArabicDate(dep.created_at)}</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <StatusBadge tone={dep.status === 'successful' ? 'green' : dep.status === 'pending' ? 'amber' : 'rose'}>
+                          {dep.status}
+                        </StatusBadge>
+                        <span className="font-black tabular-nums">{formatLYD(Number(dep.amount_lyd))}</span>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -664,6 +849,26 @@ export function AdminUsersView({
                       <span className={`font-black tabular-nums ${l.direction === 'credit' ? 'text-emerald-700' : 'text-rose-700'}`}>
                         {l.direction === 'credit' ? '+' : '-'}{formatLYD(Number(l.amount))}
                       </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <h4 className="font-black text-[#17183F] mb-2">تذاكر الدعم ({detail.tickets.length})</h4>
+              {detail.tickets.length === 0 ? (
+                <p className="text-slate-400">لا توجد تذاكر دعم.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                  {detail.tickets.slice(0, 8).map((t) => (
+                    <div key={t.id} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <div className="min-w-0">
+                        <span className="font-bold">#{t.ticket_number}</span>
+                        <span className="mx-1.5 text-slate-600 truncate">{t.subject_ar}</span>
+                      </div>
+                      <StatusBadge tone={t.status === 'resolved' || t.status === 'closed' ? 'green' : 'amber'}>
+                        {t.status}
+                      </StatusBadge>
                     </div>
                   ))}
                 </div>
@@ -737,7 +942,9 @@ export function AdminWalletsView({
   onNotify: NotifyFn;
 }) {
   const [wallets, setWallets] = useState<AdminWallet[]>([]);
+  const [allUsers, setAllUsers] = useState<AdminUser[]>([]);
   const [ledger, setLedger] = useState<AdminLedgerRow[]>([]);
+  const [loading, setLoading] = useState(false);
   const [targetUserId, setTargetUserId] = useState('');
   const [direction, setDirection] = useState<'credit' | 'debit'>('credit');
   const [amount, setAmount] = useState('');
@@ -746,38 +953,86 @@ export function AdminWalletsView({
 
   const load = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const res = await fetch('/api/admin/wallets', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const data = (await res.json()) as { wallets?: AdminWallet[]; ledger?: AdminLedgerRow[] };
-    setWallets(data.wallets ?? []);
-    setLedger(data.ledger ?? []);
-  }, [accessToken, isStaffReady]);
+    setLoading(true);
+    try {
+      const [wRes, uRes] = await Promise.all([
+        fetch('/api/admin/wallets', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+        fetch('/api/admin/users', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+      ]);
+      const data = (await wRes.json().catch(() => ({}))) as {
+        wallets?: AdminWallet[];
+        ledger?: AdminLedgerRow[];
+        error?: string;
+      };
+      if (!wRes.ok) {
+        onNotify(data.error || 'تعذر جلب بيانات المحافظ', 'error');
+        return;
+      }
+      setWallets(data.wallets ?? []);
+      setLedger(data.ledger ?? []);
+      if (uRes.ok) {
+        const uData = (await uRes.json().catch(() => ({}))) as { items?: AdminUser[] };
+        setAllUsers(uData.items ?? []);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
     return () => window.clearTimeout(t);
   }, [load]);
 
+  const submitAdjustment = async () => {
+    return fetch('/api/admin/wallets', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'ZarnixStore',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        target_user_id: targetUserId,
+        direction,
+        amount: Number(amount),
+        reason,
+      }),
+    });
+  };
+
   const handleAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!accessToken) return;
     setSaving(true);
     try {
-      const res = await fetch('/api/admin/wallets', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          target_user_id: targetUserId,
-          direction,
-          amount: Number(amount),
-          reason,
-        }),
-      });
-      const data = (await res.json()) as { error?: string };
+      let res = await submitAdjustment();
+      let data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+
+      if (res.status === 428 || data.code === 'BIOMETRIC_STEP_UP_REQUIRED') {
+        onNotify('مطلوب التحقق ببصمة المدير لإتمام التعديل المالي...', 'info');
+        const step = await verifyBiometricStepUp('admin');
+        if (!step.ok) {
+          onNotify(step.error || 'تعذر التحقق بالبصمة الإدارية', 'error');
+          return;
+        }
+        res = await submitAdjustment();
+        data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+      }
+
       if (!res.ok) {
         onNotify(data.error || 'تعذر تنفيذ التعديل المالي', 'error');
         return;
@@ -795,28 +1050,64 @@ export function AdminWalletsView({
   const totalDeposited = wallets.reduce((s, w) => s + Number(w.total_deposited ?? 0), 0);
   const totalSpent = wallets.reduce((s, w) => s + Number(w.total_spent ?? 0), 0);
 
+  const selectableCustomers = (() => {
+    const map = new Map<string, { user_id: string; name: string; phone: string; balance: number }>();
+    for (const w of wallets) {
+      map.set(w.user_id, {
+        user_id: w.user_id,
+        name: w.profiles?.full_name || 'عميل',
+        phone: w.profiles?.phone || '—',
+        balance: Number(w.balance ?? 0),
+      });
+    }
+    for (const u of allUsers) {
+      if (!map.has(u.id)) {
+        map.set(u.id, {
+          user_id: u.id,
+          name: u.full_name || 'عميل',
+          phone: u.phone || '—',
+          balance: Number(u.wallet_accounts?.[0]?.balance ?? 0),
+        });
+      }
+    }
+    return Array.from(map.values());
+  })();
+
   return (
     <div className="space-y-4">
       <AdminPageHeader
         title="إدارة المحافظ ودفتر القيود"
-        subtitle="كافة التعديلات تمر عبر RPC ذري غير قابل للحذف أو التلاعب وتوثّق تلقائياً."
+        subtitle="كافة التعديلات تمر عبر RPC ذري غير قابل للحذف أو التلاعب وتدعم التحقق بالبصمة الإدارية."
         actions={
-          ledger.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                downloadCsv(
-                  'zarnix-wallet-ledger.csv',
-                  ['العميل', 'النوع', 'الاتجاه', 'المبلغ LYD', 'الرصيد بعد', 'الوصف', 'التاريخ'],
-                  ledger.map((l) => [l.profiles?.phone ?? '', l.tx_type, l.direction, l.amount, l.balance_after, l.description_ar, l.created_at])
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>تصدير CSV</span>
-            </button>
-          )
+          <div className="flex items-center gap-2">
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void load()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
+            {ledger.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsv(
+                    'zarnix-wallet-ledger.csv',
+                    ['العميل', 'النوع', 'الاتجاه', 'المبلغ LYD', 'الرصيد بعد', 'الوصف', 'التاريخ'],
+                    ledger.map((l) => [l.profiles?.phone ?? '', l.tx_type, l.direction, l.amount, l.balance_after, l.description_ar, l.created_at])
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>تصدير CSV</span>
+              </button>
+            )}
+          </div>
         }
       />
 
@@ -849,9 +1140,9 @@ export function AdminWalletsView({
                 className="rounded-xl border border-slate-200 px-3 py-2 font-bold"
               >
                 <option value="">اختر العميل</option>
-                {wallets.map((w) => (
-                  <option key={w.id} value={w.user_id}>
-                    {w.profiles?.full_name || 'عميل'} ({w.profiles?.phone || '—'}) — {formatLYD(Number(w.balance))}
+                {selectableCustomers.map((c) => (
+                  <option key={c.user_id} value={c.user_id}>
+                    {c.name} ({c.phone}) — {formatLYD(c.balance)}
                   </option>
                 ))}
               </select>
@@ -975,22 +1266,37 @@ export function AdminPaymentsView({
   const [deposits, setDeposits] = useState<AdminDeposit[]>([]);
   const [txs, setTxs] = useState<AdminTx[]>([]);
   const [webhooks, setWebhooks] = useState<AdminWebhook[]>([]);
+  const [loading, setLoading] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
 
   const loadPayments = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const res = await fetch('/api/admin/payments', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const d = (await res.json()) as {
-      deposits?: AdminDeposit[];
-      transactions?: AdminTx[];
-      webhooks?: AdminWebhook[];
-    };
-    setDeposits(d.deposits ?? []);
-    setTxs(d.transactions ?? []);
-    setWebhooks(d.webhooks ?? []);
-  }, [accessToken, isStaffReady]);
+    setLoading(true);
+    try {
+      const res = await fetch('/api/admin/payments', {
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const d = (await res.json().catch(() => ({}))) as {
+        deposits?: AdminDeposit[];
+        transactions?: AdminTx[];
+        webhooks?: AdminWebhook[];
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotify?.(d.error || 'تعذر جلب سجلات المدفوعات', 'error');
+        return;
+      }
+      setDeposits(d.deposits ?? []);
+      setTxs(d.transactions ?? []);
+      setWebhooks(d.webhooks ?? []);
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void loadPayments(), 0);
@@ -1003,6 +1309,7 @@ export function AdminPaymentsView({
     try {
       const res = await fetch('/api/payments/mypay/reconcile', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'ZarnixStore',
@@ -1027,6 +1334,19 @@ export function AdminPaymentsView({
       <AdminPageHeader
         title="مدفوعات MyPay و Webhooks"
         subtitle="مراقبة طلبات الإيداع، معاملات الدفع، وصحة توقيع X-MyPay-Signature ومطابقة GET /payment/status."
+        actions={
+          isStaffReady && (
+            <button
+              type="button"
+              onClick={() => void loadPayments()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          )
+        }
       />
 
       {!isStaffReady ? (

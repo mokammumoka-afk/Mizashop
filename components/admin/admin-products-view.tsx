@@ -12,9 +12,11 @@ import {
   Loader2,
   Package,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import type { Category, DeliveryType, Product } from '@/types/zarnix';
 import { calcDiscountPercent, formatLYD, getDeliveryTypeMeta } from '@/lib/format';
@@ -115,15 +117,22 @@ export function AdminProductsView({
     setLoading(true);
     try {
       const res = await fetch('/api/admin/products', {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      if (!res.ok) return;
-      const data = (await res.json()) as { items?: AdminProductRow[] };
+      const data = (await res.json().catch(() => ({}))) as { items?: AdminProductRow[]; error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب قائمة المنتجات', 'error');
+        return;
+      }
       setItems(data.items ?? []);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, isStaffReady]);
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void loadProducts(), 0);
@@ -276,13 +285,15 @@ export function AdminProductsView({
     try {
       const res = await fetch('/api/admin/products', {
         method: form.id ? 'PATCH' : 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         onNotify(data.error || 'تعذر حفظ المنتج', 'error');
         return;
@@ -303,14 +314,17 @@ export function AdminProductsView({
     }
     const res = await fetch('/api/admin/products', {
       method: 'PATCH',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'ZarnixStore',
         Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify({ id: p.id, is_published: !p.is_published }),
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
-      onNotify('تعذر تحديث حالة النشر', 'error');
+      onNotify(data.error || 'تعذر تحديث حالة النشر', 'error');
       return;
     }
     onNotify(p.is_published ? 'تم إخفاء المنتج (مسودة)' : 'تم نشر المنتج في المتجر', 'success');
@@ -326,11 +340,16 @@ export function AdminProductsView({
         `/api/admin/products?id=${encodeURIComponent(confirmTarget.id)}${confirmTarget.restore ? '&restore=1' : ''}`,
         {
           method: 'DELETE',
-          headers: { Authorization: `Bearer ${accessToken}` },
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
         }
       );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        onNotify('تعذر تنفيذ العملية', 'error');
+        onNotify(data.error || 'تعذر تنفيذ العملية', 'error');
         return;
       }
       onNotify(confirmTarget.restore ? 'تمت استعادة المنتج' : 'تمت أرشفة المنتج بنجاح', 'success');
@@ -369,6 +388,17 @@ export function AdminProductsView({
         subtitle="تحكم كامل بجميع تفاصيل المنتج: التسعير، نماذج التسليم الثلاثة، الوسائط، المواصفات التقنية، وحزم الملفات الخاصة."
         actions={
           <>
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void loadProducts()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={exportProductsCsv}
@@ -686,8 +716,28 @@ export function AdminProductsView({
                 </label>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="block font-bold text-slate-600">
-                  الرابط الإنجليزي (Slug) *
+                <div className="block font-bold text-slate-600">
+                  <div className="flex items-center justify-between">
+                    <span>الرابط الإنجليزي (Slug) *</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const base = (form.subtitle_ar || form.title_ar)
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '-')
+                          .replace(/^-|-$/g, '');
+                        const suffix = Math.random().toString(36).slice(2, 6);
+                        setForm((f) => ({
+                          ...f,
+                          slug: base.length >= 3 ? base : `miza-item-${suffix}`,
+                        }));
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#702BE8] hover:underline"
+                    >
+                      <Wand2 className="h-3 w-3" />
+                      <span>توليد تلقائي</span>
+                    </button>
+                  </div>
                   <input
                     type="text"
                     required
@@ -697,7 +747,7 @@ export function AdminProductsView({
                     placeholder="miza-store-pro"
                     className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono outline-none focus:border-[#702BE8]"
                   />
-                </label>
+                </div>
                 <label className="block font-bold text-slate-600">
                   التصنيف
                   <select
@@ -935,6 +985,18 @@ export function AdminProductsView({
                   </div>
                 </div>
               </div>
+
+              <label className="block font-bold text-slate-600">
+                رابط فيديو المعاينة (اختياري)
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={form.video_preview_url}
+                  onChange={(e) => setForm((f) => ({ ...f, video_preview_url: e.target.value }))}
+                  placeholder="https://youtube.com/... أو رابط فيديو MP4"
+                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 outline-none focus:border-[#702BE8]"
+                />
+              </label>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">

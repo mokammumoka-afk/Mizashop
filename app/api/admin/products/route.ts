@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireStaff, writeAuditLog } from '@/lib/admin-auth';
+import { isSafeRelativeOrHttpUrl } from '@/lib/security/guards';
+
+const safeUrlString = z
+  .string()
+  .max(600)
+  .refine((v) => !v.trim() || isSafeRelativeOrHttpUrl(v), { message: 'الرابط غير صالح' });
 
 const mediaItemSchema = z.object({
   media_type: z.enum(['image', 'video', 'logo']),
-  url: z.string().min(1).max(600),
+  url: safeUrlString.refine((v) => v.trim().length > 0),
   caption_ar: z.string().max(180).nullable().optional(),
 });
 
@@ -37,9 +43,9 @@ const productSchema = z.object({
   instant_delivery: z.boolean().default(true),
   price_lyd: z.number().nonnegative(),
   original_price_lyd: z.number().nonnegative().nullable().optional(),
-  thumbnail_url: z.string().max(500).default(''),
-  live_demo_url: z.string().max(500).nullable().optional(),
-  video_preview_url: z.string().max(500).nullable().optional(),
+  thumbnail_url: safeUrlString.default(''),
+  live_demo_url: safeUrlString.nullable().optional(),
+  video_preview_url: safeUrlString.nullable().optional(),
   hosting_duration_months: z.number().int().positive().nullable().optional(),
   domain_included: z.boolean().default(false),
   renewal_included: z.boolean().default(false),
@@ -64,7 +70,18 @@ export async function GET(req: NextRequest) {
     .select('*, product_media(*), product_specs(*), product_deliverables(*)')
     .order('created_at', { ascending: false });
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  return NextResponse.json({ items: data ?? [] });
+
+  const sortByOrder = <T extends { sort_order?: number | null }>(arr?: T[] | null) =>
+    [...(arr ?? [])].sort((a, b) => Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0));
+
+  const items = (data ?? []).map((p) => ({
+    ...p,
+    product_media: sortByOrder(p.product_media),
+    product_specs: sortByOrder(p.product_specs),
+    product_deliverables: sortByOrder(p.product_deliverables),
+  }));
+
+  return NextResponse.json({ items });
 }
 
 export async function POST(req: NextRequest) {
@@ -85,18 +102,19 @@ export async function POST(req: NextRequest) {
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
 
   if (media?.length) {
-    await auth.supabase.from('product_media').insert(
+    const { error: mediaErr } = await auth.supabase.from('product_media').insert(
       media.map((m, idx) => ({
         product_id: data.id,
         media_type: m.media_type,
-        url: m.url,
+        url: m.url.trim(),
         caption_ar: m.caption_ar ?? null,
         sort_order: idx,
       }))
     );
+    if (mediaErr) return NextResponse.json({ error: mediaErr.message }, { status: 400 });
   }
   if (specs?.length) {
-    await auth.supabase.from('product_specs').insert(
+    const { error: specErr } = await auth.supabase.from('product_specs').insert(
       specs.map((s, idx) => ({
         product_id: data.id,
         spec_label: s.spec_label,
@@ -105,9 +123,10 @@ export async function POST(req: NextRequest) {
         sort_order: idx,
       }))
     );
+    if (specErr) return NextResponse.json({ error: specErr.message }, { status: 400 });
   }
   if (deliverables_all?.length) {
-    await auth.supabase.from('product_deliverables').insert(
+    const { error: delErr } = await auth.supabase.from('product_deliverables').insert(
       deliverables_all.map((d, idx) => ({
         product_id: data.id,
         kind: d.kind,
@@ -116,6 +135,7 @@ export async function POST(req: NextRequest) {
         sort_order: idx,
       }))
     );
+    if (delErr) return NextResponse.json({ error: delErr.message }, { status: 400 });
   }
 
   await writeAuditLog(auth.supabase, {
@@ -149,21 +169,22 @@ export async function PATCH(req: NextRequest) {
   if (media !== undefined) {
     await auth.supabase.from('product_media').delete().eq('product_id', id);
     if (media.length > 0) {
-      await auth.supabase.from('product_media').insert(
+      const { error: mediaErr } = await auth.supabase.from('product_media').insert(
         media.map((m, idx) => ({
           product_id: id,
           media_type: m.media_type,
-          url: m.url,
+          url: m.url.trim(),
           caption_ar: m.caption_ar ?? null,
           sort_order: idx,
         }))
       );
+      if (mediaErr) return NextResponse.json({ error: mediaErr.message }, { status: 400 });
     }
   }
   if (specs !== undefined) {
     await auth.supabase.from('product_specs').delete().eq('product_id', id);
     if (specs.length > 0) {
-      await auth.supabase.from('product_specs').insert(
+      const { error: specErr } = await auth.supabase.from('product_specs').insert(
         specs.map((s, idx) => ({
           product_id: id,
           spec_label: s.spec_label,
@@ -172,12 +193,13 @@ export async function PATCH(req: NextRequest) {
           sort_order: idx,
         }))
       );
+      if (specErr) return NextResponse.json({ error: specErr.message }, { status: 400 });
     }
   }
   if (deliverables_all !== undefined) {
     await auth.supabase.from('product_deliverables').delete().eq('product_id', id);
     if (deliverables_all.length > 0) {
-      await auth.supabase.from('product_deliverables').insert(
+      const { error: delErr } = await auth.supabase.from('product_deliverables').insert(
         deliverables_all.map((d, idx) => ({
           product_id: id,
           kind: d.kind,
@@ -186,6 +208,7 @@ export async function PATCH(req: NextRequest) {
           sort_order: idx,
         }))
       );
+      if (delErr) return NextResponse.json({ error: delErr.message }, { status: 400 });
     }
   }
 

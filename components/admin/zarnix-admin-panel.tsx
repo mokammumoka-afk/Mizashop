@@ -98,6 +98,7 @@ export function ZarnixAdminPanel() {
     setAuthModalOpen,
     signOut,
     showToast,
+    refreshCatalog,
   } = useStore();
 
   const [activeNav, setActiveNav] = useState<AdminTab>('dashboard');
@@ -109,13 +110,27 @@ export function ZarnixAdminPanel() {
   const [loadingOverview, setLoadingOverview] = useState(false);
 
   const loadOverview = useCallback(async (rangeDays: number) => {
-    if (!status.supabaseConfigured || !accessToken) return;
+    if (!status.supabaseConfigured || !accessToken) {
+      setOverview(null);
+      return;
+    }
     setLoadingOverview(true);
     try {
       const res = await fetch(`/api/admin/overview?days=${rangeDays}`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      const data = (await res.json()) as AdminOverviewData;
+      const data = (await res.json().catch(() => ({}))) as AdminOverviewData;
+      if (!res.ok) {
+        setOverview({
+          configured: status.supabaseConfigured,
+          error: data.error || 'تعذر التحقق من الصلاحيات الإدارية.',
+        });
+        return;
+      }
       setOverview(data);
     } catch {
       setOverview({ configured: false, error: 'تعذر جلب بيانات لوحة الإدارة.' });
@@ -147,17 +162,44 @@ export function ZarnixAdminPanel() {
     [showToast]
   );
 
-  const isStaffReady = Boolean(status.supabaseConfigured && accessToken && !overview?.error);
-  const activeItem = NAV_ITEMS.find((n) => n.id === activeNav) ?? NAV_ITEMS[0];
+  const isStaffReady = Boolean(
+    status.supabaseConfigured && accessToken && !loadingOverview && overview && !overview.error
+  );
+
+  const SUPPORT_TABS: AdminTab[] = useMemo(
+    () => ['dashboard', 'products', 'categories', 'orders', 'users', 'reviews', 'notifications'],
+    []
+  );
+
+  const allowedNavItems = useMemo(() => {
+    const roles = overview?.roles ?? [];
+    const isAdmin = roles.includes('super_admin') || roles.includes('admin');
+    if (roles.length > 0 && !isAdmin && roles.includes('support')) {
+      return NAV_ITEMS.filter((n) => SUPPORT_TABS.includes(n.id));
+    }
+    return NAV_ITEMS;
+  }, [overview?.roles, SUPPORT_TABS]);
+
+  const effectiveNav: AdminTab = allowedNavItems.some((n) => n.id === activeNav)
+    ? activeNav
+    : 'dashboard';
+
+  const activeItem = allowedNavItems.find((n) => n.id === effectiveNav) ?? allowedNavItems[0];
   const stats = overview?.stats;
+
+  const handleCatalogChanged = useCallback(() => {
+    void loadOverview(days);
+    void refreshCatalog();
+  }, [days, loadOverview, refreshCatalog]);
 
   const filteredCmdItems = useMemo(() => {
     const q = cmdQuery.trim().toLowerCase();
-    if (!q) return NAV_ITEMS;
-    return NAV_ITEMS.filter((n) => n.label.toLowerCase().includes(q) || n.id.includes(q));
-  }, [cmdQuery]);
+    if (!q) return allowedNavItems;
+    return allowedNavItems.filter((n) => n.label.toLowerCase().includes(q) || n.id.includes(q));
+  }, [cmdQuery, allowedNavItems]);
 
   const navigateTo = (tab: AdminTab) => {
+    if (!allowedNavItems.some((n) => n.id === tab)) return;
     setActiveNav(tab);
     setMobileMenuOpen(false);
     setCmdOpen(false);
@@ -186,7 +228,8 @@ export function ZarnixAdminPanel() {
 
       <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
         {NAV_GROUPS.map((group) => {
-          const groupItems = NAV_ITEMS.filter((i) => i.group === group.key);
+          const groupItems = allowedNavItems.filter((i) => i.group === group.key);
+          if (groupItems.length === 0) return null;
           return (
             <div key={group.key}>
               <p className="px-3 mb-1.5 text-[10px] font-extrabold tracking-wide text-slate-400">
@@ -195,7 +238,7 @@ export function ZarnixAdminPanel() {
               <div className="space-y-0.5">
                 {groupItems.map((item) => {
                   const Icon = item.icon;
-                  const active = activeNav === item.id;
+                  const active = effectiveNav === item.id;
                   const badge = item.badgeKey && stats ? stats[item.badgeKey] : 0;
                   return (
                     <button
@@ -337,13 +380,45 @@ export function ZarnixAdminPanel() {
 
         {/* Main Viewport */}
         <main className="mx-auto w-full max-w-7xl flex-1 p-3.5 pb-24 sm:p-6 lg:pb-10">
-          {overview?.error && status.supabaseConfigured && (
-            <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-bold text-rose-800">
-              {overview.error}
+          {status.supabaseConfigured && (!user || overview?.error) && (
+            <div className="mb-4 flex flex-col gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-900 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="h-5 w-5 shrink-0 text-rose-600 mt-0.5" />
+                <div>
+                  <p className="font-black text-sm">
+                    {!user ? 'مطلوب تسجيل الدخول بحساب إداري' : 'صلاحيات الحساب الحالي لا تسمح بإدارة اللوحة'}
+                  </p>
+                  <p className="mt-0.5 font-semibold text-rose-800/90">
+                    {overview?.error || 'سجّل الدخول بحساب يملك دور super_admin أو admin أو support لفتح جميع الوظائف.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {!user ? (
+                  <button
+                    type="button"
+                    onClick={() => setAuthModalOpen(true)}
+                    className="rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-[#5B21B6]"
+                  >
+                    تسجيل دخول الإدارة
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await signOut();
+                      setAuthModalOpen(true);
+                    }}
+                    className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-rose-700"
+                  >
+                    تبديل الحساب
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
-          {activeNav === 'dashboard' && (
+          {effectiveNav === 'dashboard' && (
             <AdminDashboardView
               overview={overview}
               loading={loadingOverview}
@@ -358,36 +433,38 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'products' && (
+          {effectiveNav === 'products' && (
             <AdminProductsView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
               categories={categories}
               fallbackProducts={products}
               onNotify={handleNotify}
-              onCatalogChanged={() => void loadOverview(days)}
+              onCatalogChanged={handleCatalogChanged}
             />
           )}
 
-          {activeNav === 'categories' && (
+          {effectiveNav === 'categories' && (
             <AdminCategoriesView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
               fallbackCategories={categories}
               onNotify={handleNotify}
+              onCatalogChanged={handleCatalogChanged}
             />
           )}
 
-          {activeNav === 'banners' && (
+          {effectiveNav === 'banners' && (
             <AdminBannersView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
               fallbackBanners={banners}
               onNotify={handleNotify}
+              onCatalogChanged={handleCatalogChanged}
             />
           )}
 
-          {activeNav === 'orders' && (
+          {effectiveNav === 'orders' && (
             <AdminOrdersView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -395,7 +472,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'users' && (
+          {effectiveNav === 'users' && (
             <AdminUsersView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -403,7 +480,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'wallets' && (
+          {effectiveNav === 'wallets' && (
             <AdminWalletsView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -411,7 +488,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'payments' && (
+          {effectiveNav === 'payments' && (
             <AdminPaymentsView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -419,7 +496,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'coupons' && (
+          {effectiveNav === 'coupons' && (
             <AdminCouponsView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -427,7 +504,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'reviews' && (
+          {effectiveNav === 'reviews' && (
             <AdminReviewsSupportView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -435,7 +512,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'notifications' && (
+          {effectiveNav === 'notifications' && (
             <AdminNotificationsView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -443,7 +520,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'security' && (
+          {effectiveNav === 'security' && (
             <AdminSecurityView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -451,7 +528,7 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'roles' && (
+          {effectiveNav === 'roles' && (
             <AdminRolesView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -459,11 +536,11 @@ export function ZarnixAdminPanel() {
             />
           )}
 
-          {activeNav === 'audit' && (
+          {effectiveNav === 'audit' && (
             <AdminAuditView accessToken={accessToken} isStaffReady={isStaffReady} />
           )}
 
-          {activeNav === 'settings' && (
+          {effectiveNav === 'settings' && (
             <AdminSettingsView
               accessToken={accessToken}
               isStaffReady={isStaffReady}
@@ -488,7 +565,7 @@ export function ZarnixAdminPanel() {
             { id: 'more' as const, label: 'المزيد', icon: Menu },
           ].map((item) => {
             const Icon = item.icon;
-            const active = item.id !== 'more' && activeNav === item.id;
+            const active = item.id !== 'more' && effectiveNav === item.id;
             return (
               <button
                 key={item.id}

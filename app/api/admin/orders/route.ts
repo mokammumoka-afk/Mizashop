@@ -1,17 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireStaff, writeAuditLog } from '@/lib/admin-auth';
+import { isSafeRelativeOrHttpUrl } from '@/lib/security/guards';
+
+const safeOptionalUrl = z
+  .string()
+  .max(500)
+  .refine((v) => !v.trim() || isSafeRelativeOrHttpUrl(v), { message: 'الرابط غير صالح' })
+  .nullable()
+  .optional();
 
 const updateOrderSchema = z.object({
   order_id: z.string().uuid(),
   status: z.enum(['processing', 'preparing', 'ready_for_delivery', 'delivered', 'cancelled', 'refunded']).optional(),
   internal_notes: z.string().max(1000).nullable().optional(),
+  refund_to_wallet: z.boolean().optional(),
   item_update: z
     .object({
       order_item_id: z.string().uuid(),
       delivery_status: z.enum(['processing', 'preparing', 'ready_for_delivery', 'delivered', 'cancelled', 'refunded']),
-      delivery_url: z.string().max(500).nullable().optional(),
-      live_site_url: z.string().max(500).nullable().optional(),
+      delivery_url: safeOptionalUrl,
+      live_site_url: safeOptionalUrl,
       storage_file_path: z.string().max(500).nullable().optional(),
       hosting_started_at: z.string().nullable().optional(),
       hosting_expires_at: z.string().nullable().optional(),
@@ -51,28 +60,86 @@ export async function PATCH(req: NextRequest) {
   const parsed = updateOrderSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'بيانات تحديث الطلب غير صالحة.' }, { status: 400 });
 
-  const { order_id, status, internal_notes, item_update } = parsed.data;
-  const { data: orderRow } = await auth.supabase.from('orders').select('user_id, order_number').eq('id', order_id).single();
+  const { order_id, status, internal_notes, refund_to_wallet, item_update } = parsed.data;
+  const { data: orderRow, error: fetchErr } = await auth.supabase
+    .from('orders')
+    .select('id, user_id, order_number, total_lyd, status')
+    .eq('id', order_id)
+    .single();
+
+  if (fetchErr || !orderRow) {
+    return NextResponse.json({ error: 'الطلب غير موجود.' }, { status: 404 });
+  }
 
   if (status || internal_notes !== undefined) {
-    await auth.supabase
+    const { error: ordErr } = await auth.supabase
       .from('orders')
       .update({
         ...(status ? { status } : {}),
         ...(internal_notes !== undefined ? { internal_notes } : {}),
       })
       .eq('id', order_id);
+    if (ordErr) {
+      return NextResponse.json({ error: ordErr.message }, { status: 400 });
+    }
   }
 
   if (item_update) {
     const { order_item_id, ...itemFields } = item_update;
-    await auth.supabase
+    const { error: itemErr } = await auth.supabase
       .from('order_items')
       .update({
         ...itemFields,
         ...(itemFields.delivery_status === 'delivered' ? { delivered_at: new Date().toISOString() } : {}),
       })
-      .eq('id', order_item_id);
+      .eq('id', order_item_id)
+      .eq('order_id', order_id);
+    if (itemErr) {
+      return NextResponse.json({ error: itemErr.message }, { status: 400 });
+    }
+  }
+
+  let refundedAmount = 0;
+  if (refund_to_wallet && status === 'refunded' && Number(orderRow.total_lyd) > 0) {
+    const refundRef = `ref_${orderRow.id}`;
+    const { data: existingRef } = await auth.supabase
+      .from('wallet_ledger')
+      .select('id')
+      .eq('reference_key', refundRef)
+      .maybeSingle();
+
+    if (!existingRef) {
+      const { data: wallet } = await auth.supabase
+        .from('wallet_accounts')
+        .select('id, balance')
+        .eq('user_id', orderRow.user_id)
+        .maybeSingle();
+
+      if (wallet) {
+        const amountNum = Number(orderRow.total_lyd);
+        const newBalance = Number((Number(wallet.balance) + amountNum).toFixed(2));
+        const { error: ledgerErr } = await auth.supabase.from('wallet_ledger').insert({
+          wallet_id: wallet.id,
+          user_id: orderRow.user_id,
+          tx_type: 'refund',
+          amount: amountNum,
+          direction: 'credit',
+          balance_after: newBalance,
+          reference_key: refundRef,
+          source: 'admin_refund',
+          description_ar: `استرداد قيمة الطلب رقم ${orderRow.order_number}`,
+          metadata: { order_id: orderRow.id },
+          created_by: auth.userId,
+        });
+        if (!ledgerErr) {
+          await auth.supabase
+            .from('wallet_accounts')
+            .update({ balance: newBalance, updated_at: new Date().toISOString() })
+            .eq('id', wallet.id);
+          refundedAmount = amountNum;
+        }
+      }
+    }
   }
 
   await writeAuditLog(auth.supabase, {
@@ -80,17 +147,26 @@ export async function PATCH(req: NextRequest) {
     action: 'order_updated',
     target_table: 'orders',
     target_id: order_id,
-    after_state: parsed.data,
+    before_state: { status: orderRow.status },
+    after_state: { ...parsed.data, refunded_amount: refundedAmount },
   });
 
-  if (orderRow && (status === 'ready_for_delivery' || status === 'delivered' || item_update?.delivery_status === 'delivered' || status === 'cancelled' || status === 'refunded')) {
+  if (
+    status === 'ready_for_delivery' ||
+    status === 'delivered' ||
+    item_update?.delivery_status === 'delivered' ||
+    status === 'cancelled' ||
+    status === 'refunded'
+  ) {
     const title =
       status === 'delivered' || item_update?.delivery_status === 'delivered'
         ? 'تم تسليم طلبك'
         : status === 'ready_for_delivery'
         ? 'أصبح طلبك جاهزاً للتسليم'
         : status === 'refunded'
-        ? 'تم استرداد الطلب'
+        ? refundedAmount > 0
+          ? `تم استرداد ${refundedAmount} د.ل لمحفظتك`
+          : 'تم استرداد الطلب'
         : 'تم إلغاء الطلب';
     await auth.supabase.from('notifications').insert({
       user_id: orderRow.user_id,
@@ -101,5 +177,5 @@ export async function PATCH(req: NextRequest) {
     });
   }
 
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, refunded_amount: refundedAmount });
 }

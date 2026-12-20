@@ -45,6 +45,7 @@ interface StoreContextValue {
   products: Product[];
   banners: Banner[];
   catalogLoading: boolean;
+  refreshCatalog: () => Promise<void>;
 
   // Navigation state (App Shell)
   activeTab: AppTab;
@@ -210,51 +211,70 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (notifRes.data) setNotifications(notifRes.data as NotificationItem[]);
   }, []);
 
+  const fetchCatalogRows = useCallback(async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return null;
+    const [catRes, bnRes, prodRes] = await Promise.all([
+      supabase.from('categories').select('*').eq('is_active', true).order('sort_order'),
+      supabase.from('banners').select('*').eq('is_active', true).order('sort_order'),
+      supabase
+        .from('products')
+        .select('*, product_media(*), product_specs(*), product_deliverables(*)')
+        .eq('is_published', true)
+        .eq('is_archived', false)
+        .order('created_at', { ascending: false }),
+    ]);
+
+    const nextCategories = catRes.data ? (catRes.data as Category[]) : null;
+    const nextBanners = bnRes.data ? (bnRes.data as Banner[]) : null;
+    const nextProducts = prodRes.data
+      ? prodRes.data.map((p) => {
+          const raw = p as Record<string, unknown>;
+          const dels = (raw.product_deliverables as Product['deliverables']) ?? [];
+          return {
+            ...p,
+            media: (raw.product_media as Product['media']) ?? [],
+            specs: (raw.product_specs as Product['specs']) ?? [],
+            deliverables: dels.filter((d) => d.kind === 'deliverable'),
+            features: dels.filter((d) => d.kind === 'feature'),
+            highlights: dels
+              .filter((d) => d.kind === 'highlight')
+              .map((d) => ({ label_ar: d.label_ar, icon_key: d.icon_key })),
+          } as Product;
+        })
+      : null;
+
+    return { nextCategories, nextBanners, nextProducts };
+  }, []);
+
+  const loadCatalog = useCallback(async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
+    setCatalogLoading(true);
+    try {
+      const result = await fetchCatalogRows();
+      if (result?.nextCategories) setCategories(result.nextCategories);
+      if (result?.nextBanners) setBanners(result.nextBanners);
+      if (result?.nextProducts) setProducts(result.nextProducts);
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, [fetchCatalogRows]);
+
   // Load live Supabase catalog & session if configured
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) return;
 
-    Promise.resolve()
-      .then(() => {
-        setCatalogLoading(true);
-        return Promise.all([
-          supabase.from('categories').select('*').eq('is_active', true).order('sort_order'),
-          supabase.from('banners').select('*').eq('is_active', true).order('sort_order'),
-          supabase
-            .from('products')
-            .select('*, product_media(*), product_specs(*), product_deliverables(*)')
-            .eq('is_published', true)
-            .eq('is_archived', false)
-            .order('created_at', { ascending: false }),
-        ]);
+    let cancelled = false;
+    fetchCatalogRows()
+      .then((result) => {
+        if (cancelled || !result) return;
+        if (result.nextCategories) setCategories(result.nextCategories);
+        if (result.nextBanners) setBanners(result.nextBanners);
+        if (result.nextProducts) setProducts(result.nextProducts);
       })
-      .then(([catRes, bnRes, prodRes]) => {
-        if (catRes.data && catRes.data.length > 0) {
-          setCategories(catRes.data as Category[]);
-        }
-        if (bnRes.data && bnRes.data.length > 0) {
-          setBanners(bnRes.data as Banner[]);
-        }
-        if (prodRes.data && prodRes.data.length > 0) {
-          const mapped = prodRes.data.map((p) => {
-            const raw = p as Record<string, unknown>;
-            const dels = (raw.product_deliverables as Product['deliverables']) ?? [];
-            return {
-              ...p,
-              media: (raw.product_media as Product['media']) ?? [],
-              specs: (raw.product_specs as Product['specs']) ?? [],
-              deliverables: dels.filter((d) => d.kind === 'deliverable'),
-              features: dels.filter((d) => d.kind === 'feature'),
-              highlights: dels
-                .filter((d) => d.kind === 'highlight')
-                .map((d) => ({ label_ar: d.label_ar, icon_key: d.icon_key })),
-            } as Product;
-          });
-          setProducts(mapped);
-        }
-      })
-      .finally(() => setCatalogLoading(false));
+      .catch(() => {});
 
     // Restore session strictly from HttpOnly server cookies (zero browser storage)
     fetch('/api/auth/session', {
@@ -263,13 +283,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { authenticated?: boolean; access_token?: string; user?: { id: string } } | null) => {
-        if (data?.authenticated && data.access_token && data.user?.id) {
+        if (!cancelled && data?.authenticated && data.access_token && data.user?.id) {
           setAccessToken(data.access_token);
           void loadUserRecords(data.user.id);
         }
       })
       .catch(() => {});
-  }, [loadUserRecords]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchCatalogRows, loadUserRecords]);
 
   // Realtime notifications & wallet updates when signed in
   useEffect(() => {
@@ -436,6 +460,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       products,
       banners,
       catalogLoading,
+      refreshCatalog: loadCatalog,
       activeTab,
       setActiveTab,
       accountSection,
@@ -478,6 +503,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       products,
       banners,
       catalogLoading,
+      loadCatalog,
       activeTab,
       accountSection,
       selectedCategoryId,

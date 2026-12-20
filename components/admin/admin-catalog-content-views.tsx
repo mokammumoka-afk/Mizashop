@@ -3,12 +3,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Edit3,
+  Eye,
+  EyeOff,
   FolderKanban,
   Layers,
   Loader2,
   Plus,
+  RefreshCw,
   Tag,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import type { Banner, Category } from '@/types/zarnix';
 import { formatArabicDate, formatLYD } from '@/lib/format';
@@ -51,11 +55,13 @@ export function AdminCategoriesView({
   isStaffReady,
   fallbackCategories,
   onNotify,
+  onCatalogChanged,
 }: {
   accessToken: string | null;
   isStaffReady: boolean;
   fallbackCategories: Category[];
   onNotify: NotifyFn;
+  onCatalogChanged?: () => void;
 }) {
   const [items, setItems] = useState<Category[]>([]);
   const [loading, setLoading] = useState(false);
@@ -79,14 +85,22 @@ export function AdminCategoriesView({
     setLoading(true);
     try {
       const res = await fetch('/api/admin/categories', {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      const data = (await res.json()) as { items?: Category[] };
+      const data = (await res.json().catch(() => ({}))) as { items?: Category[]; error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب التصنيفات', 'error');
+        return;
+      }
       setItems(data.items ?? []);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, isStaffReady]);
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
@@ -131,13 +145,24 @@ export function AdminCategoriesView({
       onNotify('تتطلب العملية ربط Supabase وتسجيل دخول المدير.', 'error');
       return;
     }
+    const cleanSlug = form.slug
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '');
+    if (cleanSlug.length < 2) {
+      onNotify('يرجى إدخال Slug إنجليزي صالح (حرفين على الأقل).', 'error');
+      return;
+    }
     setSaving(true);
     try {
-      const cleanSlug = form.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-');
       const res = await fetch('/api/admin/categories', {
         method: form.id ? 'PATCH' : 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
@@ -152,7 +177,7 @@ export function AdminCategoriesView({
           is_active: form.is_active,
         }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         onNotify(data.error || 'تعذر حفظ التصنيف', 'error');
         return;
@@ -160,6 +185,7 @@ export function AdminCategoriesView({
       onNotify(form.id ? 'تم تعديل التصنيف' : 'تم إضافة التصنيف', 'success');
       setModalOpen(false);
       await load();
+      onCatalogChanged?.();
     } finally {
       setSaving(false);
     }
@@ -169,15 +195,21 @@ export function AdminCategoriesView({
     if (!delTarget || !accessToken) return;
     const res = await fetch(`/api/admin/categories?id=${encodeURIComponent(delTarget.id)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'ZarnixStore',
+        Authorization: `Bearer ${accessToken}`,
+      },
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
-      onNotify('تعذر حذف التصنيف (قد يكون مرتبطاً بمنتجات).', 'error');
+      onNotify(data.error || 'تعذر حذف التصنيف (قد يكون مرتبطاً بمنتجات).', 'error');
       return;
     }
     onNotify('تم حذف التصنيف بنجاح', 'success');
     setDelTarget(null);
     await load();
+    onCatalogChanged?.();
   };
 
   return (
@@ -186,14 +218,27 @@ export function AdminCategoriesView({
         title={`التصنيفات (${list.length})`}
         subtitle="إدارة أقسام المتجر، الأيقونات، ألوان التدرج، والترتيب في الصفحة الرئيسية."
         actions={
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white"
-          >
-            <Plus className="h-4 w-4" />
-            <span>إضافة تصنيف</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void load()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white"
+            >
+              <Plus className="h-4 w-4" />
+              <span>إضافة تصنيف</span>
+            </button>
+          </div>
         }
       />
 
@@ -275,17 +320,31 @@ export function AdminCategoriesView({
                 className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 outline-none"
               />
             </label>
-            <label className="block font-bold text-slate-600">
-              Slug *
+            <div className="block font-bold text-slate-600">
+              <div className="flex items-center justify-between">
+                <span>Slug *</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const suffix = Math.random().toString(36).slice(2, 6);
+                    setForm((f) => ({ ...f, slug: `cat-${suffix}` }));
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#702BE8] hover:underline"
+                >
+                  <Wand2 className="h-3 w-3" />
+                  <span>توليد</span>
+                </button>
+              </div>
               <input
                 type="text"
                 required
                 dir="ltr"
                 value={form.slug}
                 onChange={(e) => setForm((f) => ({ ...f, slug: e.target.value }))}
+                placeholder="mobile-apps"
                 className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono outline-none"
               />
-            </label>
+            </div>
           </div>
           <label className="block font-bold text-slate-600">
             وصف مختصر
@@ -365,13 +424,16 @@ export function AdminBannersView({
   isStaffReady,
   fallbackBanners,
   onNotify,
+  onCatalogChanged,
 }: {
   accessToken: string | null;
   isStaffReady: boolean;
   fallbackBanners: Banner[];
   onNotify: NotifyFn;
+  onCatalogChanged?: () => void;
 }) {
   const [items, setItems] = useState<Banner[]>([]);
+  const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [delTarget, setDelTarget] = useState<Banner | null>(null);
   const [saving, setSaving] = useState(false);
@@ -390,12 +452,25 @@ export function AdminBannersView({
 
   const load = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const res = await fetch('/api/admin/banners', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const data = (await res.json()) as { items?: Banner[] };
-    setItems(data.items ?? []);
-  }, [accessToken, isStaffReady]);
+    setLoading(true);
+    try {
+      const res = await fetch('/api/admin/banners', {
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as { items?: Banner[]; error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب البنرات', 'error');
+        return;
+      }
+      setItems(data.items ?? []);
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
@@ -446,8 +521,10 @@ export function AdminBannersView({
     try {
       const res = await fetch('/api/admin/banners', {
         method: form.id ? 'PATCH' : 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
@@ -463,13 +540,15 @@ export function AdminBannersView({
           is_active: form.is_active,
         }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        onNotify('تعذر حفظ البانر', 'error');
+        onNotify(data.error || 'تعذر حفظ البانر', 'error');
         return;
       }
       onNotify(form.id ? 'تم تعديل البانر' : 'تم إضافة البانر بنجاح', 'success');
       setModalOpen(false);
       await load();
+      onCatalogChanged?.();
     } finally {
       setSaving(false);
     }
@@ -477,13 +556,23 @@ export function AdminBannersView({
 
   const handleDelete = async () => {
     if (!delTarget || !accessToken) return;
-    await fetch(`/api/admin/banners?id=${encodeURIComponent(delTarget.id)}`, {
+    const res = await fetch(`/api/admin/banners?id=${encodeURIComponent(delTarget.id)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'ZarnixStore',
+        Authorization: `Bearer ${accessToken}`,
+      },
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      onNotify(data.error || 'تعذر حذف البانر', 'error');
+      return;
+    }
     onNotify('تم حذف البانر', 'success');
     setDelTarget(null);
     await load();
+    onCatalogChanged?.();
   };
 
   return (
@@ -492,18 +581,33 @@ export function AdminBannersView({
         title={`البنرات والمحتوى الترويجي (${list.length})`}
         subtitle="إدارة شرائح الـ Hero الرئيسية والبنر الترويجي الأوسط مع معاينة مباشرة ورفع الصور."
         actions={
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white"
-          >
-            <Plus className="h-4 w-4" />
-            <span>إضافة بانر</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void load()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white"
+            >
+              <Plus className="h-4 w-4" />
+              <span>إضافة بانر</span>
+            </button>
+          </div>
         }
       />
 
-      {list.length === 0 ? (
+      {loading ? (
+        <TableSkeleton rows={3} cols={3} />
+      ) : list.length === 0 ? (
         <EmptyState icon={FolderKanban} title="لا توجد بنرات بعد" />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -632,6 +736,17 @@ export function AdminBannersView({
             </label>
           </div>
           <label className="block font-bold text-slate-600">
+            رابط الزر (اختياري)
+            <input
+              type="text"
+              dir="ltr"
+              value={form.cta_href}
+              onChange={(e) => setForm((f) => ({ ...f, cta_href: e.target.value }))}
+              placeholder="/?tab=categories أو https://..."
+              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2"
+            />
+          </label>
+          <label className="block font-bold text-slate-600">
             رابط الصورة
             <div className="mt-1 flex gap-2">
               <input
@@ -685,6 +800,7 @@ interface AdminCouponRow {
   max_discount_lyd?: number | null;
   usage_count: number;
   usage_limit?: number | null;
+  starts_at?: string | null;
   ends_at?: string | null;
   is_active: boolean;
 }
@@ -703,6 +819,7 @@ export function AdminCouponsView({
   const [modalOpen, setModalOpen] = useState(false);
   const [delTarget, setDelTarget] = useState<AdminCouponRow | null>(null);
   const [saving, setSaving] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [form, setForm] = useState({
     id: '',
     code: '',
@@ -711,6 +828,7 @@ export function AdminCouponsView({
     min_order_lyd: '0',
     max_discount_lyd: '',
     usage_limit: '',
+    starts_at: '',
     ends_at: '',
     is_active: true,
   });
@@ -720,14 +838,22 @@ export function AdminCouponsView({
     setLoading(true);
     try {
       const res = await fetch('/api/admin/coupons', {
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
-      const data = (await res.json()) as { items?: AdminCouponRow[] };
+      const data = (await res.json().catch(() => ({}))) as { items?: AdminCouponRow[]; error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب الكوبونات', 'error');
+        return;
+      }
       setItems(data.items ?? []);
     } finally {
       setLoading(false);
     }
-  }, [accessToken, isStaffReady]);
+  }, [accessToken, isStaffReady, onNotify]);
 
   useEffect(() => {
     const t = window.setTimeout(() => void load(), 0);
@@ -743,6 +869,7 @@ export function AdminCouponsView({
       min_order_lyd: '0',
       max_discount_lyd: '',
       usage_limit: '',
+      starts_at: '',
       ends_at: '',
       is_active: true,
     });
@@ -758,6 +885,7 @@ export function AdminCouponsView({
       min_order_lyd: String(c.min_order_lyd ?? 0),
       max_discount_lyd: c.max_discount_lyd ? String(c.max_discount_lyd) : '',
       usage_limit: c.usage_limit ? String(c.usage_limit) : '',
+      starts_at: c.starts_at ? c.starts_at.slice(0, 10) : '',
       ends_at: c.ends_at ? c.ends_at.slice(0, 10) : '',
       is_active: c.is_active,
     });
@@ -770,28 +898,37 @@ export function AdminCouponsView({
       onNotify('تتطلب العملية ربط Supabase وتسجيل دخول المدير.', 'error');
       return;
     }
+    const val = Number(form.discount_value);
+    if (form.discount_type === 'percent' && val > 100) {
+      onNotify('نسبة الخصم يجب ألا تتجاوز 100%.', 'error');
+      return;
+    }
     setSaving(true);
     try {
       const res = await fetch('/api/admin/coupons', {
         method: form.id ? 'PATCH' : 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({
           ...(form.id ? { id: form.id } : {}),
           code: form.code.trim().toUpperCase(),
           discount_type: form.discount_type,
-          discount_value: Number(form.discount_value),
+          discount_value: val,
           min_order_lyd: Number(form.min_order_lyd || 0),
           max_discount_lyd: form.max_discount_lyd ? Number(form.max_discount_lyd) : null,
           usage_limit: form.usage_limit ? Number(form.usage_limit) : null,
-          ends_at: form.ends_at ? new Date(form.ends_at).toISOString() : null,
+          starts_at: form.starts_at ? `${form.starts_at}T00:00:00.000Z` : null,
+          ends_at: form.ends_at ? `${form.ends_at}T23:59:59.000Z` : null,
           is_active: form.is_active,
         }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        onNotify('تعذر حفظ الكوبون', 'error');
+        onNotify(data.error || 'تعذر حفظ الكوبون', 'error');
         return;
       }
       onNotify(form.id ? 'تم تعديل الكوبون' : 'تم إنشاء الكوبون بنجاح', 'success');
@@ -802,13 +939,49 @@ export function AdminCouponsView({
     }
   };
 
+  const toggleActive = async (c: AdminCouponRow) => {
+    if (!accessToken) return;
+    setTogglingId(c.id);
+    try {
+      const res = await fetch('/api/admin/coupons', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ id: c.id, is_active: !c.is_active }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر تغيير حالة الكوبون', 'error');
+        return;
+      }
+      onNotify(c.is_active ? 'تم إيقاف الكوبون' : 'تم تفعيل الكوبون', 'success');
+      await load();
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
   const handleDelete = async () => {
     if (!delTarget || !accessToken) return;
-    await fetch(`/api/admin/coupons?id=${encodeURIComponent(delTarget.id)}`, {
+    const res = await fetch(`/api/admin/coupons?id=${encodeURIComponent(delTarget.id)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'ZarnixStore',
+        Authorization: `Bearer ${accessToken}`,
+      },
     });
-    onNotify('تم حذف الكوبون', 'success');
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      onNotify(data.error || 'تعذر حذف الكوبون', 'error');
+      setDelTarget(null);
+      return;
+    }
+    onNotify('تم حذف الكوبون بنجاح', 'success');
     setDelTarget(null);
     await load();
   };
@@ -817,16 +990,29 @@ export function AdminCouponsView({
     <div className="space-y-4">
       <AdminPageHeader
         title={`الكوبونات والعروض (${items.length})`}
-        subtitle="إنشاء أكواد خصم نسبية أو ثابتة مع حد أدنى للطلب وسقف استخدام وتاريخ انتهاء."
+        subtitle="إنشاء أكواد خصم نسبية أو ثابتة مع حد أدنى للطلب وسقف استخدام وتاريخ بداية وانتهاء."
         actions={
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white"
-          >
-            <Plus className="h-4 w-4" />
-            <span>إضافة كوبون</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void load()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 text-xs font-extrabold text-white"
+            >
+              <Plus className="h-4 w-4" />
+              <span>إضافة كوبون</span>
+            </button>
+          </div>
         }
       />
 
@@ -864,6 +1050,7 @@ export function AdminCouponsView({
                 <div className="text-[11px] text-slate-500 space-y-1 tabular-nums">
                   <p>الحد الأدنى للطلب: {formatLYD(c.min_order_lyd)}</p>
                   <p>الاستخدام: {c.usage_count}{c.usage_limit ? ` / ${c.usage_limit}` : ' (غير محدود)'}</p>
+                  {c.starts_at && <p>يبدأ في: {formatArabicDate(c.starts_at)}</p>}
                   {c.ends_at && <p>ينتهي في: {formatArabicDate(c.ends_at)}</p>}
                 </div>
                 {c.usage_limit && (
@@ -881,8 +1068,18 @@ export function AdminCouponsView({
                   </button>
                   <button
                     type="button"
+                    disabled={togglingId === c.id}
+                    onClick={() => void toggleActive(c)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {c.is_active ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    <span>{c.is_active ? 'إيقاف' : 'تفعيل'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setDelTarget(c)}
                     className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-50 text-rose-600"
+                    aria-label="حذف الكوبون"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -919,7 +1116,7 @@ export function AdminCouponsView({
               dir="ltr"
               value={form.code}
               onChange={(e) => setForm((f) => ({ ...f, code: e.target.value.toUpperCase() }))}
-              placeholder="ZARNIX20"
+              placeholder="MIZA20"
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-mono font-bold uppercase"
             />
           </label>
@@ -941,6 +1138,7 @@ export function AdminCouponsView({
                 type="number"
                 required
                 min={1}
+                max={form.discount_type === 'percent' ? 100 : undefined}
                 step="0.01"
                 value={form.discount_value}
                 onChange={(e) => setForm((f) => ({ ...f, discount_value: e.target.value }))}
@@ -971,19 +1169,28 @@ export function AdminCouponsView({
               />
             </label>
           </div>
+          <label className="block font-bold text-slate-600">
+            أقصى قيمة خصم (LYD - اختياري)
+            <input
+              type="number"
+              min={1}
+              value={form.max_discount_lyd}
+              onChange={(e) => setForm((f) => ({ ...f, max_discount_lyd: e.target.value }))}
+              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 tabular-nums"
+            />
+          </label>
           <div className="grid grid-cols-2 gap-3">
             <label className="block font-bold text-slate-600">
-              أقصى قيمة خصم (LYD)
+              تاريخ البداية (اختياري)
               <input
-                type="number"
-                min={1}
-                value={form.max_discount_lyd}
-                onChange={(e) => setForm((f) => ({ ...f, max_discount_lyd: e.target.value }))}
-                className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 tabular-nums"
+                type="date"
+                value={form.starts_at}
+                onChange={(e) => setForm((f) => ({ ...f, starts_at: e.target.value }))}
+                className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2"
               />
             </label>
             <label className="block font-bold text-slate-600">
-              تاريخ الانتهاء
+              تاريخ الانتهاء (اختياري)
               <input
                 type="date"
                 value={form.ends_at}

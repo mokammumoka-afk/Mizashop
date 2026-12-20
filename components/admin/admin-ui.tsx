@@ -313,10 +313,18 @@ export function FileUploadButton({
       fd.append('kind', kind);
       const res = await fetch('/api/admin/uploads', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${accessToken}` },
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'X-Requested-With': 'ZarnixStore',
+        },
         body: fd,
       });
-      const data = (await res.json()) as { url?: string; path?: string; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        url?: string;
+        path?: string;
+        error?: string;
+      };
       if (!res.ok || !data.path) {
         onError(data.error || 'تعذر رفع الملف إلى Storage.');
         return;

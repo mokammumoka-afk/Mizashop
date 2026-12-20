@@ -6,6 +6,7 @@ import {
   History,
   Loader2,
   Plus,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Trash2,
@@ -21,6 +22,7 @@ import {
 } from './admin-types';
 import {
   AdminPageHeader,
+  ConfirmModal,
   EmptyState,
   StatusBadge,
 } from './admin-ui';
@@ -31,6 +33,12 @@ interface StaffRoleRow {
   role: AppRole;
   created_at: string;
   profiles?: { full_name?: string; phone?: string; email?: string } | null;
+}
+
+interface SelectableUser {
+  id: string;
+  full_name: string;
+  phone: string;
 }
 
 const RBAC_MATRIX: { cap: string; super_admin: boolean; admin: boolean; support: boolean; customer: boolean }[] = [
@@ -52,18 +60,53 @@ export function AdminRolesView({
   onNotify: NotifyFn;
 }) {
   const [items, setItems] = useState<StaffRoleRow[]>([]);
+  const [users, setUsers] = useState<SelectableUser[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [targetUserId, setTargetUserId] = useState('');
+  const [manualUuid, setManualUuid] = useState(false);
   const [role, setRole] = useState<AppRole>('support');
   const [saving, setSaving] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<StaffRoleRow | null>(null);
+  const [revoking, setRevoking] = useState(false);
 
   const load = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const res = await fetch('/api/admin/roles', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!res.ok) return;
-    const data = (await res.json()) as { items?: StaffRoleRow[] };
-    setItems(data.items ?? []);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [rRes, uRes] = await Promise.all([
+        fetch('/api/admin/roles', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+        fetch('/api/admin/users', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'ZarnixStore',
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }),
+      ]);
+      const data = (await rRes.json().catch(() => ({}))) as {
+        items?: StaffRoleRow[];
+        error?: string;
+      };
+      if (!rRes.ok) {
+        setLoadError(data.error || 'تعذر تحميل الأدوار والصلاحيات');
+        return;
+      }
+      setItems(data.items ?? []);
+      if (uRes.ok) {
+        const uData = (await uRes.json().catch(() => ({}))) as { items?: SelectableUser[] };
+        setUsers(uData.items ?? []);
+      }
+    } finally {
+      setLoading(false);
+    }
   }, [accessToken, isStaffReady]);
 
   useEffect(() => {
@@ -78,13 +121,15 @@ export function AdminRolesView({
     try {
       const res = await fetch('/api/admin/roles', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({ user_id: targetUserId.trim(), role }),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         onNotify(data.error || 'تعذر منح الصلاحية', 'error');
         return;
@@ -97,19 +142,30 @@ export function AdminRolesView({
     }
   };
 
-  const handleRevoke = async (id: string) => {
-    if (!accessToken) return;
-    const res = await fetch(`/api/admin/roles?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const data = (await res.json()) as { error?: string };
-    if (!res.ok) {
-      onNotify(data.error || 'تعذرت إزالة الصلاحية', 'error');
-      return;
+  const handleRevoke = async () => {
+    if (!revokeTarget || !accessToken) return;
+    setRevoking(true);
+    try {
+      const res = await fetch(`/api/admin/roles?id=${encodeURIComponent(revokeTarget.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذرت إزالة الصلاحية (سحب الصلاحيات حصري للمدير العام)', 'error');
+        setRevokeTarget(null);
+        return;
+      }
+      onNotify('تمت إزالة الصلاحية', 'success');
+      setRevokeTarget(null);
+      await load();
+    } finally {
+      setRevoking(false);
     }
-    onNotify('تمت إزالة الصلاحية', 'success');
-    await load();
   };
 
   return (
@@ -117,6 +173,19 @@ export function AdminRolesView({
       <AdminPageHeader
         title="الأدوار والصلاحيات (RBAC)"
         subtitle="إدارة فريق العمل وضبط حدود الوصول المحمية على مستوى الخادم وRLS."
+        actions={
+          isStaffReady && (
+            <button
+              type="button"
+              onClick={() => void load()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          )
+        }
       />
 
       {/* Permission Matrix */}
@@ -151,35 +220,66 @@ export function AdminRolesView({
 
       {!isStaffReady ? (
         <EmptyState icon={ShieldCheck} title="بانتظار ربط Supabase" description="سجّل دخول super_admin لإدارة أدوار الفريق." />
+      ) : loadError ? (
+        <div className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-bold text-rose-800">
+          {loadError}
+        </div>
       ) : (
         <>
-          <form onSubmit={handleAssign} className="rounded-2xl border border-slate-200 bg-white p-4 flex flex-wrap gap-2.5 text-xs">
-            <input
-              type="text"
-              required
-              dir="ltr"
-              value={targetUserId}
-              onChange={(e) => setTargetUserId(e.target.value)}
-              placeholder="User UUID (من قسم المستخدمين)"
-              className="flex-1 min-w-[200px] rounded-xl border border-slate-200 px-3 py-2 font-mono"
-            />
-            <select
-              value={role}
-              onChange={(e) => setRole(e.target.value as AppRole)}
-              className="rounded-xl border border-slate-200 px-3 py-2 font-bold"
-            >
-              <option value="support">دعم فني (support)</option>
-              <option value="admin">مدير (admin)</option>
-              <option value="super_admin">مدير عام (super_admin)</option>
-            </select>
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 font-bold text-white"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>منح الصلاحية</span>
-            </button>
+          <form onSubmit={handleAssign} className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2 text-xs">
+            <div className="flex flex-wrap gap-2.5">
+              {!manualUuid && users.length > 0 ? (
+                <select
+                  required
+                  value={targetUserId}
+                  onChange={(e) => setTargetUserId(e.target.value)}
+                  className="flex-1 min-w-[200px] rounded-xl border border-slate-200 px-3 py-2 font-bold"
+                >
+                  <option value="">اختر المستخدم المراد ترقيته</option>
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.full_name || 'عميل'} ({u.phone || u.id.slice(0, 8)})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  required
+                  dir="ltr"
+                  value={targetUserId}
+                  onChange={(e) => setTargetUserId(e.target.value)}
+                  placeholder="User UUID (من قسم المستخدمين)"
+                  className="flex-1 min-w-[200px] rounded-xl border border-slate-200 px-3 py-2 font-mono"
+                />
+              )}
+              <select
+                value={role}
+                onChange={(e) => setRole(e.target.value as AppRole)}
+                className="rounded-xl border border-slate-200 px-3 py-2 font-bold"
+              >
+                <option value="support">دعم فني (support)</option>
+                <option value="admin">مدير (admin)</option>
+                <option value="super_admin">مدير عام (super_admin)</option>
+              </select>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-4 py-2 font-bold text-white disabled:opacity-60"
+              >
+                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                <span>منح الصلاحية</span>
+              </button>
+            </div>
+            {users.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setManualUuid((v) => !v)}
+                className="text-[10px] font-bold text-[#702BE8] hover:underline"
+              >
+                {manualUuid ? 'الاختيار من قائمة العملاء' : 'أو إدخال User UUID يدوياً'}
+              </button>
+            )}
           </form>
 
           <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
@@ -203,8 +303,9 @@ export function AdminRolesView({
                       <td className="px-4 py-2.5 text-left">
                         <button
                           type="button"
-                          onClick={() => void handleRevoke(item.id)}
+                          onClick={() => setRevokeTarget(item)}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-rose-50 text-rose-600"
+                          aria-label="سحب الصلاحية"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -217,6 +318,16 @@ export function AdminRolesView({
           </div>
         </>
       )}
+
+      <ConfirmModal
+        open={Boolean(revokeTarget)}
+        title="إزالة الصلاحية؟"
+        description={`سيتم سحب دور "${revokeTarget ? ROLE_META[revokeTarget.role]?.label : ''}" من "${revokeTarget?.profiles?.full_name || revokeTarget?.profiles?.phone || 'المستخدم'}".`}
+        confirmLabel="سحب الصلاحية"
+        loading={revoking}
+        onConfirm={() => void handleRevoke()}
+        onCancel={() => setRevokeTarget(null)}
+      />
     </div>
   );
 }
@@ -229,18 +340,37 @@ export function AdminAuditView({
   isStaffReady: boolean;
 }) {
   const [logs, setLogs] = useState<AdminAuditLog[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [tableFilter, setTableFilter] = useState('all');
   const [expanded, setExpanded] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    const params = new URLSearchParams();
-    if (tableFilter !== 'all') params.set('table', tableFilter);
-    const res = await fetch(`/api/admin/settings?${params.toString()}`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    const data = (await res.json()) as { auditLogs?: AdminAuditLog[] };
-    setLogs(data.auditLogs ?? []);
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const params = new URLSearchParams();
+      if (tableFilter !== 'all') params.set('table', tableFilter);
+      const res = await fetch(`/api/admin/settings?${params.toString()}`, {
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        auditLogs?: AdminAuditLog[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error || 'تعذر جلب سجل التدقيق');
+        return;
+      }
+      setLogs(data.auditLogs ?? []);
+    } finally {
+      setLoading(false);
+    }
   }, [accessToken, isStaffReady, tableFilter]);
 
   useEffect(() => {
@@ -254,27 +384,44 @@ export function AdminAuditView({
         title={`سجل التدقيق الأمني (${logs.length})`}
         subtitle="سجل غير قابل للتعديل يوثّق كل عملية إدارية ومالية مع الفاعل والسبب والتفاصيل."
         actions={
-          logs.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                downloadCsv(
-                  'zarnix-audit-log.csv',
-                  ['العملية', 'الجدول', 'المعرّف', 'الفاعل', 'السبب', 'التاريخ'],
-                  logs.map((l) => [l.action, l.target_table, l.target_id ?? '', l.profiles?.full_name ?? '', l.reason ?? '', l.created_at])
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>تصدير CSV</span>
-            </button>
-          )
+          <div className="flex items-center gap-2">
+            {isStaffReady && (
+              <button
+                type="button"
+                onClick={() => void load()}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+            )}
+            {logs.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsv(
+                    'zarnix-audit-log.csv',
+                    ['العملية', 'الجدول', 'المعرّف', 'الفاعل', 'السبب', 'التاريخ'],
+                    logs.map((l) => [l.action, l.target_table, l.target_id ?? '', l.profiles?.full_name ?? '', l.reason ?? '', l.created_at])
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>تصدير CSV</span>
+              </button>
+            )}
+          </div>
         }
       />
 
       {!isStaffReady ? (
         <EmptyState icon={History} title="بانتظار ربط قاعدة البيانات" description="سيظهر سجل التدقيق الكامل فور ربط Supabase." />
+      ) : errorMsg ? (
+        <div className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-bold text-rose-800">
+          {errorMsg}
+        </div>
       ) : (
         <>
           <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
@@ -344,66 +491,96 @@ export function AdminSettingsView({
 }) {
   const [storeName, setStoreName] = useState('MIZA - ميزا شوب');
   const [tagline, setTagline] = useState('كل ما تحتاجه في عالم التطبيقات والويب');
-  const [supportEmail, setSupportEmail] = useState('support@zarnixstore.ly');
+  const [supportEmail, setSupportEmail] = useState('support@miza.ly');
   const [supportPhone, setSupportPhone] = useState('+218');
   const [topupMin, setTopupMin] = useState('10');
   const [topupMax, setTopupMax] = useState('5000');
   const [mypayNotice, setMypayNotice] = useState('تتم عمليات شحن المحفظة تلقائياً بعد تأكيد بوابة MyPay.');
   const [privacyPolicy, setPrivacyPolicy] = useState('');
   const [termsPolicy, setTermsPolicy] = useState('');
+  const [loading, setLoading] = useState(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadSettings = useCallback(async () => {
     if (!isStaffReady || !accessToken) return;
-    let cancelled = false;
-    fetch('/api/admin/settings', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    })
-      .then((r) => r.json())
-      .then((data: { settings?: Array<{ key: string; value: Record<string, unknown> }> }) => {
-        if (cancelled) return;
-        const sp = data.settings?.find((s) => s.key === 'store_public')?.value;
-        if (sp) {
-          if (typeof sp.name === 'string') setStoreName(sp.name);
-          if (typeof sp.tagline_ar === 'string') setTagline(sp.tagline_ar);
-          if (typeof sp.support_email === 'string') setSupportEmail(sp.support_email);
-          if (typeof sp.support_phone === 'string') setSupportPhone(sp.support_phone);
-        }
-        const pp = data.settings?.find((s) => s.key === 'payments_public')?.value;
-        if (pp) {
-          if (typeof pp.topup_min_lyd === 'number') setTopupMin(String(pp.topup_min_lyd));
-          if (typeof pp.topup_max_lyd === 'number') setTopupMax(String(pp.topup_max_lyd));
-          if (typeof pp.mypay_notice_ar === 'string') setMypayNotice(pp.mypay_notice_ar);
-        }
-        const pol = data.settings?.find((s) => s.key === 'policies_public')?.value;
-        if (pol) {
-          if (typeof pol.privacy_ar === 'string') setPrivacyPolicy(pol.privacy_ar);
-          if (typeof pol.terms_ar === 'string') setTermsPolicy(pol.terms_ar);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [accessToken, isStaffReady]);
+    setLoading(true);
+    try {
+      const res = await fetch('/api/admin/settings', {
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ZarnixStore',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        settings?: Array<{ key: string; value: Record<string, unknown> }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotify(data.error || 'تعذر جلب الإعدادات', 'error');
+        return;
+      }
+      const sp = data.settings?.find((s) => s.key === 'store_public')?.value;
+      const pp = data.settings?.find((s) => s.key === 'payments_public')?.value;
+      const pol = data.settings?.find((s) => s.key === 'policies_public')?.value;
+
+      if (sp) {
+        if (typeof sp.name === 'string') setStoreName(sp.name);
+        if (typeof sp.tagline_ar === 'string') setTagline(sp.tagline_ar);
+        else if (typeof sp.tagline === 'string') setTagline(sp.tagline);
+        if (typeof sp.support_email === 'string') setSupportEmail(sp.support_email);
+        if (typeof sp.support_phone === 'string') setSupportPhone(sp.support_phone);
+      }
+      if (pp || sp) {
+        const minVal = pp?.topup_min_lyd ?? sp?.min_deposit_lyd;
+        const maxVal = pp?.topup_max_lyd ?? sp?.max_deposit_lyd;
+        if (typeof minVal === 'number') setTopupMin(String(minVal));
+        if (typeof maxVal === 'number') setTopupMax(String(maxVal));
+        if (typeof pp?.mypay_notice_ar === 'string') setMypayNotice(pp.mypay_notice_ar);
+      }
+      if (pol) {
+        if (typeof pol.privacy_ar === 'string') setPrivacyPolicy(pol.privacy_ar);
+        if (typeof pol.terms_ar === 'string') setTermsPolicy(pol.terms_ar);
+        else if (typeof pol.delivery_notice === 'string') setTermsPolicy(pol.delivery_notice);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, isStaffReady, onNotify]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => void loadSettings(), 0);
+    return () => window.clearTimeout(t);
+  }, [loadSettings]);
 
   const saveKey = async (key: 'store_public' | 'payments_public' | 'policies_public', value: Record<string, unknown>) => {
     if (!isStaffReady || !accessToken) {
       onNotify('حفظ الإعدادات يتطلب ربط Supabase وتسجيل دخول المدير.', 'error');
       return;
     }
+    if (key === 'payments_public') {
+      const minNum = Number(topupMin);
+      const maxNum = Number(topupMax);
+      if (!Number.isFinite(minNum) || !Number.isFinite(maxNum) || minNum < 10 || maxNum > 5000 || minNum >= maxNum) {
+        onNotify('حدود الشحن يجب أن تكون بين 10 و 5000 د.ل مع كون الأدنى أقل من الأقصى.', 'error');
+        return;
+      }
+    }
     setSavingKey(key);
     try {
       const res = await fetch('/api/admin/settings', {
         method: 'PATCH',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'ZarnixStore',
           Authorization: `Bearer ${accessToken}`,
         },
         body: JSON.stringify({ key, value }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        onNotify('تعذر حفظ الإعدادات', 'error');
+        onNotify(data.error || 'تعذر حفظ الإعدادات', 'error');
         return;
       }
       onNotify('تم حفظ الإعدادات وتوثيقها في سجل التدقيق', 'success');
@@ -417,6 +594,19 @@ export function AdminSettingsView({
       <AdminPageHeader
         title="إعدادات المتجر والتكاملات"
         subtitle="مراقبة جاهزية Supabase و Resala و MyPay، وتخصيص بيانات المتجر والسياسات وحدود الشحن."
+        actions={
+          isStaffReady && (
+            <button
+              type="button"
+              onClick={() => void loadSettings()}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>تحديث</span>
+            </button>
+          )
+        }
       />
 
       {/* Integration Status Cards */}
@@ -461,7 +651,17 @@ export function AdminSettingsView({
         <button
           type="button"
           disabled={savingKey === 'store_public'}
-          onClick={() => void saveKey('store_public', { name: storeName, tagline_ar: tagline, support_email: supportEmail, support_phone: supportPhone })}
+          onClick={() =>
+            void saveKey('store_public', {
+              name: storeName,
+              tagline,
+              tagline_ar: tagline,
+              support_email: supportEmail,
+              support_phone: supportPhone,
+              min_deposit_lyd: Number(topupMin),
+              max_deposit_lyd: Number(topupMax),
+            })
+          }
           className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-5 py-2 font-extrabold text-white"
         >
           {savingKey === 'store_public' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -475,11 +675,11 @@ export function AdminSettingsView({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <label className="block font-bold text-slate-600">
             الحد الأدنى للشحن (LYD)
-            <input type="number" value={topupMin} onChange={(e) => setTopupMin(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 tabular-nums" />
+            <input type="number" min={10} max={5000} value={topupMin} onChange={(e) => setTopupMin(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 tabular-nums" />
           </label>
           <label className="block font-bold text-slate-600">
             الحد الأقصى للشحن (LYD)
-            <input type="number" value={topupMax} onChange={(e) => setTopupMax(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 tabular-nums" />
+            <input type="number" min={10} max={5000} value={topupMax} onChange={(e) => setTopupMax(e.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 tabular-nums" />
           </label>
         </div>
         <label className="block font-bold text-slate-600">
@@ -511,7 +711,7 @@ export function AdminSettingsView({
         <button
           type="button"
           disabled={savingKey === 'policies_public'}
-          onClick={() => void saveKey('policies_public', { privacy_ar: privacyPolicy, terms_ar: termsPolicy })}
+          onClick={() => void saveKey('policies_public', { privacy_ar: privacyPolicy, terms_ar: termsPolicy, delivery_notice: termsPolicy })}
           className="inline-flex items-center gap-1.5 rounded-xl bg-[#702BE8] px-5 py-2 font-extrabold text-white"
         >
           {savingKey === 'policies_public' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -521,3 +721,4 @@ export function AdminSettingsView({
     </div>
   );
 }
+

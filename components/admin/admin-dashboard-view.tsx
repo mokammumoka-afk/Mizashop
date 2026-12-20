@@ -258,12 +258,16 @@ export function AdminDashboardView({
         />
         <StatCard
           label="التصنيفات والبنرات"
-          value={stats ? `${stats.activeBannersCount} بانر` : `${localCategoriesCount} تصنيف`}
+          value={
+            stats
+              ? `${stats.categoriesCount ?? localCategoriesCount} تصنيف · ${stats.activeBannersCount} بانر`
+              : `${localCategoriesCount} تصنيف`
+          }
           sub={stats ? `كوبونات فعالة: ${stats.activeCouponsCount}` : `بنرات: ${localBannersCount}`}
           icon={CreditCard}
           accent="slate"
           loading={loading}
-          onClick={() => onNavigate('banners')}
+          onClick={() => onNavigate('categories')}
         />
         <StatCard
           label="الإيداعات الناجحة"

@@ -40,6 +40,7 @@ export interface AdminOverviewData {
     hiddenReviewsCount: number;
     activeCouponsCount: number;
     activeBannersCount: number;
+    categoriesCount?: number;
     avgOrderValue: number;
   };
   salesSeries?: { date: string; sales: number; orders: number }[];
@@ -174,6 +175,7 @@ export const AUDIT_ACTION_AR: Record<string, string> = {
   review_hidden: 'إخفاء تقييم',
   review_deleted: 'حذف تقييم',
   ticket_status_updated: 'تغيير حالة تذكرة',
+  ticket_reply: 'رد على تذكرة دعم',
   settings_updated: 'تحديث إعدادات',
   role_assigned: 'منح صلاحية',
   role_revoked: 'إزالة صلاحية',
